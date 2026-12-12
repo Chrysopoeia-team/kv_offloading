@@ -104,6 +104,14 @@ bash sparse_kv_plan/scripts/check_build.sh "$OPS"
 python3 sparse_kv_plan/tests/check_ordered_to_plan.py --device 0 --ops-root "$OUT/src" --opapi "$OPAPI"
 ```
 
+如需查看 CPU 测试覆盖范围，可使用配套的 GCC 和 gcov。重点查看 `sparse_kv_plan_tiling.h`（分核与 UB 大小）和 `sparse_kv_plan_merge_sources.h`（有效区间与归并分段）。这两个文件的行覆盖率仅代表在 CPU 上执行的辅助逻辑，设备指令与跨核同步需要另做 NPU 验证。
+
+```bash
+COV=$(mktemp -d)
+g++ -std=c++17 -O0 --coverage -c "$PWD/sparse_kv_plan/tests/check_adaptive_tiling.cpp" -o "$COV/check.o"
+(cd "$COV" && g++ --coverage check.o -o check && ./check && gcov -b check.gcno)
+```
+
 [单算子基准](benchmarks/)仅依赖 Plan。另见 [HiSparse 集成记录](integrations/vllm_ascend/)，其中的框架实验有独立版本和依赖。
 
 本模块从上述 ops-transformer 提交引入并维护。各文件沿用原许可声明，见 [CANN](LICENSE)、[Apache-2.0](docs/Apache-2.0.txt) 和 [MulanPSL-2.0](docs/MulanPSL-2.0.txt)。

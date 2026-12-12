@@ -10,6 +10,7 @@
 
 #include <array>
 #include <cassert>
+#include <numeric>
 
 #ifdef NDEBUG
 #error "Compile this test with assertions enabled"
@@ -19,8 +20,15 @@ namespace
 {
 void CheckVisibleRange()
 {
-    // For every legal prefix length, test both padding conventions and visibility boundaries.
     std::array<int32_t, 2048> tokens;
+    uint32_t begin = 1, end = 1;
+    sparse_plan::VisibleTokenRange(tokens.data(), 0, 0, 1, begin, end);
+    assert(begin == 0 && end == 0);
+    std::iota(tokens.begin(), tokens.end(), 0);
+    sparse_plan::VisibleTokenRange(tokens.data(), tokens.size(), 2048, 2048, begin, end);
+    assert(begin == 0 && end == tokens.size());
+
+    // For every legal prefix length, test both padding conventions and visibility boundaries.
     for (uint32_t count = 0; count <= tokens.size(); ++count) {
         for (uint32_t start : {0U, static_cast<uint32_t>(tokens.size()) - count}) {
             tokens.fill(-1);
@@ -28,7 +36,6 @@ void CheckVisibleRange()
                 tokens[start + i] = 2 * i;
             }
             for (int32_t visible : {-1, 0, 1, 33, 2048, 4096, INT32_MAX}) {
-                uint32_t begin, end;
                 sparse_plan::VisibleTokenRange(tokens.data(), tokens.size(), visible, 4094, begin, end);
                 uint32_t expected = 0;
                 while (expected < count && tokens[start + expected] < visible && tokens[start + expected] < 4094) {
@@ -86,6 +93,39 @@ void CheckDispatch()
     }
 }
 
+void CheckBitmapWorkspace()
+{
+    // Use two AIVs per request to exercise the variable-size lookup area.
+    // Four-way teams have a separate fixed layout, covered by CheckDispatch.
+    const auto bytes = [](int32_t width, int32_t capacity, int32_t context) {
+        SparseKvPlanTiling tiling{};
+        uint64_t workspace = 0;
+        uint32_t blocks = 0;
+        assert(sparse_kv_plan_config::MakeJointTiling(32, 32 * width, capacity, context, 64, 64, tiling, workspace,
+                                                      blocks));
+        assert(blocks == 64);
+        return tiling.localMemoryBytes;
+    };
+    constexpr int32_t limit = 512 * 1024;
+    // First extra word grows the allocation by one 32-byte alignment unit.
+    for (int32_t width : {1, 2}) {
+        assert(bytes(width, 4096, 352 * 1024) == 123680);
+        assert(bytes(width, 4096, 352 * 1024 + 1) == 123712);
+        assert(bytes(width, 4096, limit) == 164640);
+        assert(bytes(width, 4096, limit + 1) == 123680);
+    }
+    for (int32_t width : {3, 4}) {
+        assert(bytes(width, 8192, 448 * 1024) == 181024);
+        assert(bytes(width, 8192, 448 * 1024 + 1) == 181056);
+        assert(bytes(width, 8192, limit) == 197408);
+        assert(bytes(width, 8192, limit + 1) == 181024);
+    }
+    for (int32_t width : {5, 6, 7, 8}) {
+        assert(bytes(width, 16384, limit) == 197408);
+        assert(bytes(width, 16384, limit + 1) == 197408);
+    }
+}
+
 void CheckTilingBounds()
 {
     using sparse_kv_plan_config::IsSupportedShape;
@@ -96,6 +136,10 @@ void CheckTilingBounds()
     assert(!IsSupportedShape(-1, INT64_MAX, 2048, 4096, 1, 64));
     assert(!IsSupportedShape(1, 1, -1, 4096, 1, INT64_MAX));
     assert(!IsSupportedShape(-2, 1, 2048, 4096, 1, 64));
+    assert(!IsSupportedShape(1, 0, 2048, 4096, 1, 64));
+    assert(!IsSupportedShape(1, 1, 2048, 12288, 1, 64));
+    assert(!IsSupportedShape(INT64_MAX, -1, 2048, 4096, 1, 64));
+    assert(!IsSupportedShape(3, 2, 2048, 4096, 1, 64));
     const auto accepts = [](int64_t requests, int64_t rows, int64_t capacity, int64_t limit, int32_t pageSize,
                             uint32_t cores) {
         SparseKvPlanTiling tiling{};
@@ -167,6 +211,7 @@ void CheckFinalMergeSources()
 int main()
 {
     CheckDispatch();
+    CheckBitmapWorkspace();
     CheckVisibleRange();
     CheckTilingBounds();
     CheckFinalMergeSources();
