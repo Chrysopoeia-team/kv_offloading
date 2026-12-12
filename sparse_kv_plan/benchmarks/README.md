@@ -6,7 +6,7 @@
 python3 sparse_kv_plan/benchmarks/benchmark_plan.py --cpu-only
 ```
 
-在 NPU 上采集前，按[构建说明](../README.md)安装算子、加载 CANN 和 vendor 环境，并准备匹配的 torch_npu。每次指定一个新输出目录。
+在 NPU 上采集前，按[构建说明](../README.md)安装算子、加载 CANN 和 vendor 环境，并准备匹配的 torch_npu。每次指定一个新输出目录。共享设备需通过卡池作业入口执行，`--device` 填分配后的逻辑编号。
 
 ```bash
 python3 sparse_kv_plan/benchmarks/benchmark_plan.py \
