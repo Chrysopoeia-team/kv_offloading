@@ -31,7 +31,8 @@ ge::graphStatus PlanTiling(gert::TilingContext *context)
 
     const auto &requestShape = requests->GetStorageShape();
     const auto &topkShape = topk->GetStorageShape();
-    if (requestShape.GetDimNum() != 1 || topkShape.GetDimNum() != 2 || topkShape.GetDim(1) != 2048) {
+    if (requestShape.GetDimNum() != 1 || topkShape.GetDimNum() != 2 ||
+        topkShape.GetDim(1) != sparse_kv_plan_config::kPlanTopK) {
         return ge::GRAPH_FAILED;
     }
 

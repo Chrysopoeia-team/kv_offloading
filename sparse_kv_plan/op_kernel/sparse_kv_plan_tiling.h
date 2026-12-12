@@ -11,6 +11,8 @@
 namespace sparse_kv_plan_config {
 
 constexpr uint32_t kPlanThreads = 512U;
+constexpr uint32_t kPlanTopK = 2048U;
+constexpr uint32_t kWorkspaceWordsPerRow = kPlanTopK / 2U;
 constexpr uint32_t kWarpSize = 32U;
 constexpr uint32_t kScanBankWords = 32U;
 // Keep the established aligned offset of the group control and merge buffers.
@@ -39,22 +41,40 @@ struct SparseKvPlanTiling {
     uint32_t localMemoryBytes;
 };
 static_assert(sizeof(SparseKvPlanTiling) == 48, "Sparse KV Plan tiling layout");
+
 namespace sparse_kv_plan_config {
+
+// Shape inference may see unknown dimensions. Execution always requires concrete sizes.
+inline bool IsSupportedShape(int64_t requests, int64_t rows, int64_t columns, int64_t capacity, int64_t maxToken,
+                             int64_t blockSize)
+{
+    if ((requests != -1 && requests <= 0) || (rows != -1 && rows <= 0) ||
+        (columns != -1 && columns != kPlanTopK) || maxToken <= 0 || maxToken > kLongContextLimit ||
+        (capacity != 4096 && capacity != 8192 && capacity != 16384) || blockSize <= 0 || capacity % blockSize != 0) {
+        return false;
+    }
+    // Page numbers and active_rows are int32. This bound also protects shape products.
+    const int64_t maxRows = INT32_MAX / (capacity / blockSize);
+    if (rows > maxRows || requests > maxRows) {
+        return false;
+    }
+    if (requests == -1 || rows == -1) {
+        return true;
+    }
+    const int64_t width = rows / requests;
+    const int64_t required = width <= 2 ? 4096 : (width <= 4 ? 8192 : 16384);
+    return rows % requests == 0 && width >= 1 && width <= 8 && capacity == required;
+}
 
 inline bool MakeJointTiling(int64_t maxRequests, int64_t maxRows, int64_t capacity, int64_t maxToken, int32_t blockSize,
                             uint32_t aivCount, SparseKvPlanTiling &tiling, uint64_t &workspaceInt32, uint32_t &blockDim)
 {
-    if (aivCount == 0 || maxRequests <= 0 || maxRows <= 0 || maxRows % maxRequests != 0 || maxToken <= 0 ||
-        maxToken > kLongContextLimit || blockSize <= 0) {
+    if (aivCount == 0 || maxRequests <= 0 || maxRows <= 0 ||
+        !IsSupportedShape(maxRequests, maxRows, kPlanTopK, capacity, maxToken, blockSize)) {
         return false;
     }
     const int64_t rowsPerRequest = maxRows / maxRequests;
     const bool wide = rowsPerRequest > 4;
-    const int64_t requiredCapacity = rowsPerRequest <= 2 ? 4096 : (wide ? 16384 : 8192);
-    if (rowsPerRequest > 8 || capacity != requiredCapacity || capacity % blockSize != 0 ||
-        maxRows > INT32_MAX / (capacity / blockSize)) {
-        return false;
-    }
 
     // All cooperating blocks must reach SyncAll in the same launch wave.
     uint32_t blocksPerRequest = 1U;
@@ -66,7 +86,6 @@ inline bool MakeJointTiling(int64_t maxRequests, int64_t maxRows, int64_t capaci
     // When requests outnumber the AIVs, each block advances by the launch grid.
     blockDim = maxRequests > aivCount ? aivCount : static_cast<uint32_t>(maxRequests) * blocksPerRequest;
 
-    constexpr uint64_t topK = 2048;
     const uint64_t residentCapacity = static_cast<uint64_t>(capacity);
     uint64_t reusableWords = rowsPerRequest >= 3 ? kFourWayMergeWorkspaceWords : kTwoWayMergeWorkspaceWords;
     if (maxToken > kBaselineBitmapTokens && maxToken <= kResidentBitmapLimit) {
@@ -92,9 +111,9 @@ inline bool MakeJointTiling(int64_t maxRequests, int64_t maxRows, int64_t capaci
     constexpr uint64_t ubAlignment = 32U;
     const uint32_t dynamicUb =
         static_cast<uint32_t>((scratchWords * sizeof(int32_t) + ubAlignment - 1U) & ~(ubAlignment - 1U));
-    tiling = {maxRows, topK, capacity, maxToken, maxRequests, blockSize, dynamicUb};
+    tiling = {maxRows, kPlanTopK, capacity, maxToken, maxRequests, blockSize, dynamicUb};
     // The public workspace tensor retains its shape and per-row error flags.
-    workspaceInt32 = static_cast<uint64_t>(maxRows) * topK / 2U;
+    workspaceInt32 = static_cast<uint64_t>(maxRows) * kWorkspaceWordsPerRow;
     return true;
 }
 

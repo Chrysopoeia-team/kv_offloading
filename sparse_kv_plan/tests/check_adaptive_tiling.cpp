@@ -1,10 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "../op_kernel/sparse_kv_plan_tiling.h"
 
+// The production segment builder uses only integer arithmetic.
+#define __aicore__
+#include "../op_kernel/sparse_kv_plan_merge_sources.h"
+#undef __aicore__
+
 #include <array>
 #include <cassert>
 
-int main()
+#ifdef NDEBUG
+#error "Compile this test with assertions enabled"
+#endif
+
+namespace {
+void CheckDispatch()
 {
     struct Case {
         uint32_t aivs;
@@ -47,5 +57,89 @@ int main()
             }
         }
     }
-    return 0;
+}
+
+void CheckTilingBounds()
+{
+    using sparse_kv_plan_config::IsSupportedShape;
+    assert(IsSupportedShape(-1, -1, -1, 4096, 102400, 64));
+    assert(IsSupportedShape(14, -1, 2048, 8192, 102400, 64));
+    assert(!IsSupportedShape(14, 56, 2047, 8192, 102400, 64));
+    assert(!IsSupportedShape(14, 56, 2048, 4096, 102400, 64));
+    assert(!IsSupportedShape(-1, INT64_MAX, 2048, 4096, 1, 64));
+    assert(!IsSupportedShape(1, 1, -1, 4096, 1, INT64_MAX));
+    assert(!IsSupportedShape(-2, 1, 2048, 4096, 1, 64));
+    const auto accepts = [](int64_t requests, int64_t rows, int64_t capacity, int64_t limit,
+                            int32_t pageSize, uint32_t cores) {
+        SparseKvPlanTiling tiling{};
+        uint64_t workspace = 0;
+        uint32_t blocks = 0;
+        return sparse_kv_plan_config::MakeJointTiling(requests, rows, capacity, limit, pageSize, cores,
+                                                       tiling, workspace, blocks);
+    };
+    assert(accepts(1, 1, 4096, 1, 64, 1));
+    assert(!accepts(-1, -1, 4096, 1, 64, 64));
+    assert(!accepts(0, 1, 4096, 1, 64, 64));
+    assert(!accepts(1, 0, 4096, 1, 64, 64));
+    assert(!accepts(2, 3, 4096, 1, 64, 64));
+    assert(!accepts(1, 9, 16384, 1, 64, 64));
+    assert(!accepts(1, 3, 4096, 1, 64, 64));
+    assert(!accepts(1, 5, 8192, 1, 64, 64));
+    assert(!accepts(1, 1, 4096, 0, 64, 64));
+    assert(!accepts(1, 8, 16384, 1048577, 64, 64));
+    assert(!accepts(1, 1, 4096, 1, 0, 64));
+    assert(!accepts(1, 1, 4096, 1, 63, 64));
+    assert(!accepts(1, 1, 4096, 1, 64, 0));
+
+    // The last page number must be representable in resident_block_table.
+    constexpr int64_t maxRows = INT32_MAX / (4096 / 64);
+    assert(accepts(maxRows, maxRows, 4096, 1, 64, 64));
+    assert(!accepts(maxRows + 1, maxRows + 1, 4096, 1, 64, 64));
+}
+
+void CheckFinalMergeSources()
+{
+    // The second level accepts at most 4095 records per input. Splits must
+    // preserve the exact extent of each list and start on a 32-byte boundary.
+    struct Case {
+        uint16_t left;
+        uint16_t right;
+        uint32_t expectedSources;
+    };
+    constexpr Case cases[] = {
+        {4095, 4095, 2}, {4096, 400, 3}, {400, 4096, 3}, {5200, 400, 3},
+        {4096, 4096, 4}, {8187, 1, 3}, {8188, 1, 4}, {2048, 8192, 4},
+    };
+    for (const auto &test : cases) {
+        // Offsets are in 32-bit words, each record occupies two words.
+        const uint32_t leftStart = 8;
+        const uint32_t rightStart = leftStart + 2U * ((test.left + 3U) & ~3U);
+        uint32_t offsets[4] = {leftStart, rightStart};
+        uint16_t lengths[4] = {test.left, test.right};
+        const uint32_t count = sparse_plan::wide_pair::PrepareFinalMergeSources(offsets, lengths);
+        assert(count == test.expectedSources);
+        uint32_t source = 0;
+        for (uint32_t size : {test.left, test.right}) {
+            uint32_t offset = source == 0 ? leftStart : rightStart;
+            while (size) {
+                assert(source < count && offsets[source] == offset && offset % 8U == 0);
+                const uint32_t length = lengths[source++];
+                assert(length > 0 && length <= 4095 && length <= size);
+                size -= length;
+                offset += 2U * length;
+            }
+        }
+        assert(source == count);
+        for (; source < 4; ++source) {
+            assert(offsets[source] == leftStart && lengths[source] == 0);
+        }
+    }
+}
+} // namespace
+
+int main()
+{
+    CheckDispatch();
+    CheckTilingBounds();
+    CheckFinalMergeSources();
 }
