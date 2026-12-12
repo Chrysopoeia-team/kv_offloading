@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Exercise the packaged ACLNN entry on Ascend950."""
+"""Exercise the packaged ACLNN entry and optionally compare PyTorch."""
 
 import argparse
 import ctypes as C
+import importlib
 
 import torch
 import torch_npu  # noqa: F401
@@ -90,6 +91,41 @@ class Plan:
                 self.destroy(desc)
 
 
+class TorchPlan:
+    def __init__(self, package):
+        self.op = importlib.import_module(package).ops.sparse_kv_plan
+
+    def __call__(self, inputs, state, capacity, context):
+        result = self.op(
+            *inputs,
+            *state,
+            capacity=capacity,
+            max_token=context,
+            block_size=64,
+        )
+        assert result is None
+
+
+class ComparePlans:
+    """Run ACLNN and the PyTorch binding from identical caller-owned state."""
+
+    def __init__(self, reference, actual):
+        self.reference = reference
+        self.actual = actual
+
+    def __call__(self, inputs, state, capacity, context):
+        expected = [tensor.clone() for tensor in state]
+        self.reference(inputs, expected, capacity, context)
+        self.actual(inputs, state, capacity, context)
+        rows = inputs[1].shape[0]
+        for index, (actual, reference) in enumerate(zip(state, expected)):
+            if index == 7:
+                # Only the per-row status prefix of plan_workspace is public.
+                actual = actual[:rows]
+                reference = reference[:rows]
+            torch.testing.assert_close(actual.cpu(), reference.cpu(), rtol=0, atol=0)
+
+
 def new_state(rows, capacity, device):
     def full(shape, value, dtype=torch.int32):
         return torch.full(shape, value, dtype=dtype, device=device)
@@ -109,8 +145,12 @@ def new_state(rows, capacity, device):
     ]
 
 
+def plan_capacity(width):
+    return 4096 if width <= 2 else (8192 if width <= 4 else 16384)
+
+
 def check(plan, device, width, context):
-    capacity = 8192 if width == 4 else 4096
+    capacity = plan_capacity(width)
     ranges = torch.arange(2048, dtype=torch.int32)
     topk = torch.stack([ranges + i * 512 for i in range(width)])
     # Exercise the highest token and a shortened source row.
@@ -191,7 +231,7 @@ def check(plan, device, width, context):
 
 
 def check_reclamation(plan, device, width, context, high_tokens=False):
-    capacity = 8192 if width == 4 else 4096
+    capacity = plan_capacity(width)
     shortages = (0, 1, 7)
     requests = len(shortages)
     rows = requests * width
@@ -326,17 +366,131 @@ def check_reclamation(plan, device, width, context, high_tokens=False):
     torch.testing.assert_close(slots.cpu(), expected_slots)
 
 
+def check_full_cache_turnover(plan, device):
+    # Interleave rows so the union uses every slot, including UID and slot 16383.
+    width, capacity, context = 8, 16384, 1048576
+    row = torch.arange(width, dtype=torch.int32)[:, None]
+    key = row + width * torch.arange(2048, dtype=torch.int32)[None, :]
+    state = new_state(width, capacity, device)
+    limit = torch.full((width,), context, dtype=torch.int32, device=device)
+    inputs = [torch.tensor([73], device=device), None, limit, limit,
+              torch.zeros_like(limit), torch.tensor([width], dtype=torch.int32, device=device)]
+    for offset, expected in [(0, capacity), (0, 0), (context - capacity, capacity)]:
+        inputs[1] = (key + offset).to(device)
+        plan(inputs, state, capacity, context)
+        assert state[7][:width].min().item() >= 0 and state[4].sum().item() == expected
+        slots = state[3].cpu().long()
+        assert slots.min() == 0 and slots.max() == capacity - 1
+        torch.testing.assert_close(state[1][0].cpu()[slots], key + offset)
+        if expected:
+            torch.testing.assert_close(state[5].cpu().flatten(), torch.arange(offset, offset + capacity).int())
+            torch.testing.assert_close(state[1][0].cpu()[state[6].cpu().long()], state[5].cpu())
+    # Only the last lane rolls back. A group uses the smallest stable prefix,
+    # so the final token is the sole miss even though every slot is occupied.
+    inputs[2] = limit.clone()
+    inputs[2][-1] -= 1
+    plan(inputs, state, capacity, context)
+    assert state[7][:width].min().item() >= 0 and state[4].sum().item() == 1
+    assert state[5][0, 0].item() == context - 1
+    torch.testing.assert_close(state[1][0].cpu()[state[3].cpu().long()], key + context - capacity)
+    print("PASS MTP7 full 16384-slot fill, replay, full replacement and stable-prefix rollback")
+
+
+def check_paired_dispatch(plan, device, width, requests=14):
+    """Compare a full wave with the same active rows in a larger allocation."""
+    context = 1024 * 1024
+    capacity = 4096 if width <= 2 else (8192 if width <= 4 else 16384)
+    rows = requests * width
+
+    def make_case(allocated):
+        n = allocated * width
+        row = torch.arange(n, dtype=torch.int32)[:, None]
+        pos = torch.arange(2048, dtype=torch.int32)[None, :]
+        # Spread the two middle rows over 1M. Short and empty rows exercise range boundaries.
+        query = pos * 510 + row % 4
+        query[row[:, 0] % 7 == 0, 19:] = -1
+        query[row[:, 0] % 9 == 0] = -1
+        return [
+            torch.arange(allocated, dtype=torch.int64, device=device), query.to(device),
+            torch.full((n,), context, dtype=torch.int32, device=device),
+            torch.full((n,), context, dtype=torch.int32, device=device),
+            torch.arange(allocated, dtype=torch.int32, device=device).repeat_interleave(width),
+            torch.tensor([rows], dtype=torch.int32, device=device),
+        ], new_state(n, capacity, device)
+
+    paired = make_case(requests)
+    # A 33-request allocation cannot launch pairs on a 64-AIV or 56-AIV device.
+    reference = make_case(33)
+    partial = make_case(requests + 1)
+    inactive = [t[rows:].clone() for t in partial[1]]
+    for step in range(3):
+        for inputs, state in (paired, partial, reference):
+            if step == 1:
+                inputs[0][::3] += 100  # cold and hot groups in one barrier wave
+                inputs[2][::4] //= 2   # invalidate resident tokens beyond the stable prefix
+            if step == 2:
+                inputs[4][0] = -1  # reject one malformed group while other groups continue
+            plan(inputs, state, capacity, context)
+        for i, (actual, expected) in enumerate(zip(paired[1], partial[1])):
+            # Only the status prefix of plan_workspace is public.
+            torch.testing.assert_close(actual[:rows], reference[1][i][:rows], rtol=0, atol=0)
+            torch.testing.assert_close(actual[:rows], expected[:rows], rtol=0, atol=0)
+            if i != 7:
+                torch.testing.assert_close(expected[rows:], inactive[i], rtol=0, atol=0)
+        flags = paired[1][7][:rows].cpu()
+        assert (flags[1:] >= 0).all() and (flags[0] < 0).item() == (step == 2)
+    print(f"PASS MTP{width - 1} batch{requests} full/single outputs, inactive tail, mixed reset and rejected group")
+
+
+def check_wide_window_edges(plan, device):
+    """Multiple rows select window endpoints, with padding and per-row visibility."""
+    width, capacity, context = 8, 16384, 1048576
+    edges = [0, 31, 32, 262143, 262144, 524287, 524288, 786431, 786432, context - 1]
+    query = torch.full((width, 2048), -1, dtype=torch.int32)
+    visible = torch.tensor([context, 0, 32, 262144, 524288, 524289, 786432, context], dtype=torch.int32)
+    for row in range(width):
+        if row % 2:
+            query[row, -len(edges):] = torch.tensor(edges)
+        else:
+            query[row, :len(edges)] = torch.tensor(edges)
+    valid = (query >= 0) & (query < visible[:, None])
+    union = torch.unique(query[valid], sorted=True)
+    expected = torch.full_like(query, -1)
+    expected[valid] = torch.searchsorted(union, query[valid]).int()
+    inputs = [
+        torch.tensor([41], dtype=torch.int64), query, torch.full_like(visible, context), visible,
+        torch.zeros(width, dtype=torch.int32), torch.tensor([width], dtype=torch.int32),
+    ]
+    inputs = [value.to(device) for value in inputs]
+    state = new_state(width, capacity, device)
+    for count in (union.numel(), 0):
+        plan(inputs, state, capacity, context)
+        assert state[7][:width].min().item() >= 0
+        torch.testing.assert_close(state[3].cpu(), expected)
+        assert state[4].sum().item() == count
+        torch.testing.assert_close(state[1][0, :union.numel()].cpu(), union)
+    print("PASS wide bitmap word/window endpoints, mixed padding, row visibility and warm replay")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", type=int, required=True)
     parser.add_argument("--opapi", required=True)
+    parser.add_argument(
+        "--package",
+        help="Compare the installed PyTorch binding with the ACLNN entry",
+    )
     args = parser.parse_args()
     device = torch.device(f"npu:{args.device}")
     torch.npu.set_device(device)
     plan = Plan(args.opapi)
-    for width, short_context in ((1, 102400), (2, 262144), (4, 358400)):
+    if args.package:
+        print(f"INFO comparing ACLNN with PyTorch binding: {args.package}")
+        plan = ComparePlans(plan, TorchPlan(args.package))
+    for width in range(1, 9):
+        short_context = 102400
         # 4K and 8K caches outgrow their base bitmap workspace at different lengths.
-        first_expanded = (448 if width == 4 else 352) * 1024 + 1
+        first_expanded = (448 if width >= 3 else 352) * 1024 + 1
         for context in (
             short_context,
             first_expanded,
@@ -351,6 +505,16 @@ def main():
             print(
                 f"PASS MTP{width - 1}, context {context}, highest token, shortages 0/1/7 and replay"
             )
+
+    check_wide_window_edges(plan, device)
+    check_full_cache_turnover(plan, device)
+    for width in range(1, 9):
+        check_paired_dispatch(plan, device, width)
+    # On 64 AIVs, 16 -> 17 requests crosses the four-shard launch boundary.
+    # On 56 AIVs the same transition occurs at 14 -> 15 requests.
+    for width in (5, 8):
+        for requests in (1, 15, 16, 17):
+            check_paired_dispatch(plan, device, width, requests)
 
 
 if __name__ == "__main__":

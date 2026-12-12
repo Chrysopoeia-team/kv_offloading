@@ -4,7 +4,6 @@
 #include "register/op_impl_registry.h"
 #include "tiling/platform/platform_ascendc.h"
 
-#include <algorithm>
 #include <array>
 
 namespace {
@@ -37,10 +36,12 @@ ge::graphStatus PlanTiling(gert::TilingContext *context)
     }
 
     auto *tiling = context->GetTilingData<SparseKvPlanTiling>();
+    const platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
+    uint32_t blockDim = 0;
     uint64_t workspaceWords = 0;
-    if (!tiling ||
-        !sparse_kv_plan_config::MakeJointTiling(requestShape.GetDim(0), topkShape.GetDim(0), *capacity, *maxToken,
-                                                static_cast<int32_t>(*blockSize), *tiling, workspaceWords)) {
+    if (!tiling || !sparse_kv_plan_config::MakeJointTiling(
+                       requestShape.GetDim(0), topkShape.GetDim(0), *capacity, *maxToken,
+                       static_cast<int32_t>(*blockSize), platform.GetCoreNumAiv(), *tiling, workspaceWords, blockDim)) {
         return ge::GRAPH_FAILED;
     }
     const auto rows = topkShape.GetDim(0);
@@ -68,13 +69,15 @@ ge::graphStatus PlanTiling(gert::TilingContext *context)
             return ge::GRAPH_FAILED;
         }
     }
-    const platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
-    const auto cores = std::min<int64_t>(64, platform.GetCoreNumAiv());
-    if (cores <= 0 || context->SetDynUBufSize(tiling->localMemoryBytes) != ge::GRAPH_SUCCESS) {
+    if (context->SetDynUBufSize(tiling->localMemoryBytes) != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
     }
-    context->SetBlockDim(static_cast<uint32_t>(std::min(tiling->maxRequests, cores)));
-    context->SetTilingKey(0);
+    const bool cooperative = blockDim > tiling->maxRequests;
+    if (cooperative && context->SetScheduleMode(1) != ge::GRAPH_SUCCESS) {
+        return ge::GRAPH_FAILED;
+    }
+    context->SetBlockDim(blockDim);
+    context->SetTilingKey(cooperative ? 1U : 0U);
     workspace[0] = 0;
     raw->SetDataSize(sizeof(*tiling));
     return ge::GRAPH_SUCCESS;

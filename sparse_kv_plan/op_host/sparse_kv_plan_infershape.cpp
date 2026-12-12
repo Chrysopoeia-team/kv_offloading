@@ -16,7 +16,7 @@ ge::graphStatus PlanInferShape(gert::InferShapeContext *context)
     const auto *capacity = attrs ? attrs->GetAttrPointer<int64_t>(0) : nullptr;
     const auto *blockSize = attrs ? attrs->GetAttrPointer<int64_t>(2) : nullptr;
     if (!topk || topk->GetDimNum() != 2 || !capacity || !blockSize || *blockSize <= 0 ||
-        (*capacity != 4096 && *capacity != 8192) || *capacity % *blockSize != 0) {
+        (*capacity != 4096 && *capacity != 8192 && *capacity != 16384) || *capacity % *blockSize != 0) {
         return ge::GRAPH_FAILED;
     }
     const auto rows = topk->GetDim(0);

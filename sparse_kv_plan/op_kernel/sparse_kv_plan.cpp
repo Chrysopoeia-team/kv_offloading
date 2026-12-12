@@ -6,9 +6,9 @@
  * Sparse KV Plan with ordered queries and exact resident lookup.
  * Sources: op_test_kvoffload_simt_echo@ba4c5dd9bb6aaa432abf4822607ce224bec51862
  * and @2a7b42a (reclaim redundant resident slots). The long-context lookup
- * follows the joint_ordered_long_context_512 variant.
- * One AIV per request group; MTP0/1/3 correspond to 1/2/4 query rows.
- * TopK=2048; capacity=4096/4096/8192. All group widths support up to 1 Mi tokens.
+ * follows joint_ordered_long_context_512. Paired requests use joint_ordered_dual_overlap_512 (304).
+ * Wide requests can use four AIVs within a single launch wave.
+ * TopK=2048; request widths 1..8 use capacities 4096/8192/16384. All group widths support up to 1 Mi tokens.
  *
  * RunOrderedPlan prepares each query group, assigns resident slots,
  * and publishes cache metadata. ReclaimRedundantSlots runs if the initial
@@ -16,123 +16,14 @@
  * Host integration and runtime tiling are registered separately.
  */
 
-#include <climits>
-#include <cstdint>
-
-#include "kernel_operator.h"
-#include "simt_api/asc_simt.h"
-#include "simt_api/device_atomic_functions.h"
-#include "simt_api/device_sync_functions.h"
-#include "simt_api/device_warp_functions.h"
-#include "simt_api/device_functions.h"
-#include "sparse_kv_plan_tiling.h"
+#include "basic_api/kernel_operator_scalar_intf.h"
+#include "sparse_kv_plan_common.h"
 
 #ifndef KERNEL_TASK_TYPE_DEFAULT
 #define KERNEL_TASK_TYPE_DEFAULT(type)
 #endif
 
-namespace {
-
-// Request buffers and unified-buffer layout.
-using sparse_kv_plan_config::kPlanThreads;
-using sparse_kv_plan_config::kBaselineBitmapTokens;
-using sparse_kv_plan_config::kGroupControlWords;
-using sparse_kv_plan_config::kLongContextLimit;
-using sparse_kv_plan_config::kResidentBitmapLimit;
-using sparse_kv_plan_config::kScanBankWords;
-using sparse_kv_plan_config::kScanStorageWords;
-using sparse_kv_plan_config::kTokensPerBitmapWord;
-using sparse_kv_plan_config::kWarpSize;
-constexpr uint32_t kWarpsPerBlock = kPlanThreads / kWarpSize;
-static_assert(kWarpsPerBlock <= kWarpSize && (kWarpsPerBlock & (kWarpsPerBlock - 1U)) == 0U);
-static_assert(kWarpsPerBlock <= kScanBankWords);
-
-struct PlanBuffers {
-    __gm__ int64_t *reqIds, *lastReqIds;
-    __gm__ int32_t *topkIndices, *stablePrefixLens, *visibleSeqLens, *tokenToReq;
-    __gm__ int32_t *slotToToken, *lruSlots, *currentSlots, *missCount, *missTokens, *missSlots;
-    __gm__ int32_t *rowModes, *residentRows, *residentBlockTable;
-    uint32_t topk, capacity;
-    int32_t maxToken, blockSize;
-    int64_t maxRequests;
-};
-enum RowMode : int32_t {
-    kSingleRow = 0,
-    kSharedLeader = 1,
-    kSharedFollower = 2,
-};
-__simt_callee__ __aicore__ inline uint32_t ResidentPageCount(const PlanBuffers &buffers)
-{
-    const uint32_t blockSize = static_cast<uint32_t>(buffers.blockSize);
-    if ((blockSize & (blockSize - 1U)) != 0U) {
-        return buffers.capacity / blockSize;
-    }
-    uint32_t shift = 0U;
-    for (uint32_t remaining = blockSize; remaining > 1U; remaining >>= 1U) {
-        ++shift;
-    }
-    return buffers.capacity >> shift;
-}
-
-template <typename P>
-__simt_callee__ __aicore__ inline uint32_t LowerBoundToken(P p, uint32_t n, int32_t token)
-{
-    uint32_t lo = 0, hi = n;
-    while (lo < hi) {
-        uint32_t mid = lo + ((hi - lo) >> 1U);
-        if (p[mid] < token) {
-            lo = mid + 1U;
-        } else {
-            hi = mid;
-        }
-    }
-    return lo;
-}
-// Word offsets in the UB control region shared by Scalar, SIMT, and SIMD.
-enum GroupWord : uint32_t {
-    kGroupStatus = 0,
-    kUniqueCount = 1,
-    kRecordsPerSource = 3,
-    kMergeRecordCount = 4,
-    kNeedsQueryPacking = 6,
-    kActiveSourceCount = 28,
-    kMergeOutputOffset = 30,
-    kEvictableSlots = 43,
-    kHitSlots = 44,
-    kMissingTokens = 45,
-    kDescriptorTailCount = 46,
-    kDescriptorCount = 47,
-    kValidBegin = 48,
-    kValidEnd = 56,
-    kSourceRow = 64,
-    kSourceLength = 72,
-};
-
-constexpr int32_t kGroupRejected = 0;
-constexpr int32_t kGroupReady = 1;
-constexpr int32_t kGroupCommitted = 2;
-constexpr uint32_t kInvalidUid = 65535U;
-constexpr uint32_t kLruFlagsWordOffset = 12288U;
-constexpr uint32_t kReclaimedSlotsWordOffset = 16384U;
-constexpr uint32_t kSlotOwnerMask = UINT16_MAX;
-constexpr uint32_t kOwnerRankShift = 16U;
-constexpr uint32_t kPackedSlotIndexMask = 0x3fffU;
-constexpr uint32_t kResidentHitFlag = 0x4000U;
-constexpr uint32_t kResidentInvalidFlag = 0x8000U;
-constexpr uint32_t kPartitionInvalidFlag = 0x4000U;
-constexpr uint32_t kMissOwnerFlag = 0x40000000U;
-
-constexpr int32_t kNeedsReclaim = -2;
-constexpr uint32_t kDefaultBitmapWords = kBaselineBitmapTokens / kTokensPerBitmapWord;
-constexpr uint32_t kResidentDirectoryBins = 1024U;
-static_assert(2U * kDefaultBitmapWords + 4096U / 2U <= sparse_kv_plan_config::kTwoWayMergeWorkspaceWords);
-static_assert(2U * kDefaultBitmapWords + 8192U / 2U <= sparse_kv_plan_config::kFourWayMergeWorkspaceWords);
-static_assert(kResidentDirectoryBins + 1U <= 2U * kDefaultBitmapWords);
-// For the largest cache, the partition ends where the two reclaim buffers begin.
-// The reclaim buffers are disjoint from the slot lookup that remains live.
-static_assert(8192U + 8192U / 2U <= kLruFlagsWordOffset);
-static_assert(kLruFlagsWordOffset + 8192U / 2U <= kReclaimedSlotsWordOffset);
-static_assert(kReclaimedSlotsWordOffset + 8192U / 2U <= 2U * kDefaultBitmapWords);
+namespace sparse_plan {
 
 __simt_callee__ __aicore__ inline uint32_t BitmapWordsForTokens(int32_t maxToken)
 {
@@ -144,13 +35,14 @@ __simt_callee__ __aicore__ inline uint32_t ResidentBitmapWordStride(int32_t maxT
     if (maxToken > kBaselineBitmapTokens && maxToken <= kResidentBitmapLimit) {
         return BitmapWordsForTokens(maxToken);
     }
-    // Keep the existing placement for short bitmaps and directory lookup.
+    // Short direct bitmaps use the fixed baseline stride.
     return kDefaultBitmapWords;
 }
 
-__simt_callee__ __aicore__ inline __ubuf__ uint16_t *ResidentSlotLookup(__ubuf__ int32_t *workspace, int32_t maxToken)
+__simt_callee__ __aicore__ inline __ubuf__ uint16_t *ResidentSlotLookup(__ubuf__ int32_t *workspace, int32_t maxToken, uint32_t capacity)
 {
-    return reinterpret_cast<__ubuf__ uint16_t *>(workspace + 2U * ResidentBitmapWordStride(maxToken));
+    const uint32_t offset = maxToken > kResidentBitmapLimit ? kLongContextLimit / 64U + capacity : 2U * ResidentBitmapWordStride(maxToken);
+    return reinterpret_cast<__ubuf__ uint16_t *>(workspace + offset);
 }
 
 // Cold initialization.
@@ -224,10 +116,11 @@ __simt_callee__ __aicore__ inline void InitializeColdGroup(const PlanBuffers &bu
 // SPDX-License-Identifier: Apache-2.0
 
 // Find the visible token ranges and initialize the query-to-UID map.
+template <uint32_t PairedRows = 0U>
 __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void PrepareQueryGroupVf(
     __ubuf__ int32_t *groupControl, __ubuf__ int32_t *groupData, const __gm__ int32_t *topkIndices,
     const __gm__ int32_t *visibleSeqLens, const __gm__ int32_t *tokenToReq, int64_t first, int64_t end, uint32_t topk,
-    uint32_t capacity, int32_t maxToken, int64_t maxRequests)
+    uint32_t capacity, int32_t maxToken, int64_t maxRequests, bool upperRange)
 {
     const uint32_t thread = threadIdx.x;
     const uint32_t rows = end - first;
@@ -242,7 +135,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void PrepareQueryGroupV
         groupControl[kNeedsQueryPacking] = 0;
         groupControl[kActiveSourceCount] = 0;
         // Split the merge workspace evenly between input and output records.
-        groupControl[kMergeOutputOffset] = (rows == 4U ? sparse_kv_plan_config::kFourWayMergeWorkspaceWords :
+        groupControl[kMergeOutputOffset] = (rows >= 3U ? sparse_kv_plan_config::kFourWayMergeWorkspaceWords :
                                                          sparse_kv_plan_config::kTwoWayMergeWorkspaceWords) /
                                            2U;
         const int32_t requestIndex = tokenToReq[first];
@@ -306,15 +199,11 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void PrepareQueryGroupV
     }
     asc_syncthreads();
     // Full multi-row packets overwrite every query map entry below.
-    const bool full = rows > 1U && groupControl[kGroupStatus] && groupControl[kValidBegin] == 0 &&
-                      groupControl[kValidEnd] == topk && groupControl[kValidBegin + 1] == 0 &&
-                      groupControl[kValidEnd + 1] == topk &&
-                      (rows == 2U || (groupControl[kValidBegin + 2] == 0 && groupControl[kValidEnd + 2] == topk &&
-                                      groupControl[kValidBegin + 3] == 0 && groupControl[kValidEnd + 3] == topk));
-    if (full) {
-        return;
+    bool full = rows > 1U && groupControl[kGroupStatus];
+    for (uint32_t r = 0; r < rows; ++r) {
+        full = full && groupControl[kValidBegin + r] == 0 && groupControl[kValidEnd + r] == topk;
     }
-    if (groupControl[kGroupStatus]) {
+    if (!full && groupControl[kGroupStatus]) {
         for (uint32_t queryIndex = thread; queryIndex < queryCount; queryIndex += kPlanThreads) {
             if (rows == 1U) {
                 const uint32_t validBegin = static_cast<uint32_t>(groupControl[kValidBegin]);
@@ -325,16 +214,25 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void PrepareQueryGroupV
                 if (valid && queryIndex > validBegin && token <= topkIndices[queryBase + queryIndex - 1U]) {
                     asc_atomic_min(groupControl + kGroupStatus, kGroupRejected);
                 }
-                queryToUid[queryIndex] = valid ? static_cast<uint16_t>(queryIndex - validBegin) : uint16_t{65535};
-                if (valid) {
-                    uniqueTokens[queryIndex - validBegin] = token;
+                if constexpr (PairedRows != 1U) {
+                    queryToUid[queryIndex] = valid ? static_cast<uint16_t>(queryIndex - validBegin) : kInvalidUid;
+                    if (valid) {
+                        uniqueTokens[queryIndex - validBegin] = token;
+                    }
                 }
             } else {
                 queryToUid[queryIndex] = kInvalidUid;
             }
         }
     }
-    asc_syncthreads();
+    if (!full) {
+        asc_syncthreads();
+    }
+    if constexpr (PairedRows > 1U) {
+        if (groupControl[kGroupStatus] == kGroupReady) {
+            dual_aiv::PackTokenRange<PairedRows>(groupControl - kScanStorageWords, topkIndices + queryBase, upperRange);
+        }
+    }
 }
 
 // Pack each visible token with its original query position for hardware merge.
@@ -508,35 +406,56 @@ __simt_callee__ __aicore__ inline void LookupResidentsByBitmap(
     asc_syncthreads(); // All index reads complete before the shared workspace is reused.
 }
 
-__simt_callee__ __aicore__ inline void LookupResidentsByDirectory(
-    const __gm__ int32_t *residentTokens, const __ubuf__ int32_t *uniqueTokens, __ubuf__ int32_t *directory,
+__simt_callee__ __aicore__ inline void LookupResidentsByCompactBitmap(
+    const __gm__ int32_t *residentTokens, const __ubuf__ int32_t *uniqueTokens, __ubuf__ int32_t *workspace,
     __ubuf__ uint16_t *slotLookup, uint32_t capacity, uint32_t uniqueCount, int32_t maxToken, int32_t stableEnd)
 {
-    const uint32_t thread = threadIdx.x;
-    uint32_t bucketShift = 0U;
-    while ((kResidentDirectoryBins << bucketShift) < static_cast<uint32_t>(maxToken)) {
-        ++bucketShift;
-    }
-    // Directory entries mark the first UID of each token range, plus an end sentinel.
-    for (uint32_t bucket = thread; bucket <= kResidentDirectoryBins; bucket += kPlanThreads) {
-        directory[bucket] = LowerBoundToken(uniqueTokens, uniqueCount, static_cast<int32_t>(bucket << bucketShift));
+    static_assert(kLongContextLimit / 64U + 8192U + 8192U / 2U <= sparse_kv_plan_config::kFourWayMergeWorkspaceWords);
+    static_assert(kLongContextLimit / 64U + 4096U + 4096U / 2U <= sparse_kv_plan_config::kTwoWayMergeWorkspaceWords);
+    const uint32_t buckets = (static_cast<uint32_t>(maxToken) + 63U) / 64U;
+    auto *heads = reinterpret_cast<__ubuf__ uint32_t *>(workspace);
+    auto *masks = heads + buckets;
+    for (uint32_t i = threadIdx.x; i < buckets; i += kPlanThreads) {
+        heads[i] = 0U;
     }
     asc_syncthreads();
-    for (uint32_t slot = thread; slot < capacity; slot += kPlanThreads) {
+    for (uint32_t uid = threadIdx.x; uid < uniqueCount; uid += kPlanThreads) {
+        const uint32_t bucket = static_cast<uint32_t>(uniqueTokens[uid]) >> 6U;
+        if (uid && (static_cast<uint32_t>(uniqueTokens[uid - 1U]) >> 6U) == bucket) {
+            continue;
+        }
+        uint32_t lo = 0, hi = 0, loHead = 0, hiHead = 0;
+        for (uint32_t i = uid; i < uniqueCount; ++i) {
+            const uint32_t token = uniqueTokens[i];
+            if ((token >> 6U) != bucket) break;
+            const uint32_t bit = 1U << (token & 31U);
+            if (token & 32U) {
+                if (!hi) hiHead = i + 1U;
+                hi |= bit;
+            } else {
+                if (!lo) loHead = i + 1U;
+                lo |= bit;
+            }
+        }
+        if (lo) masks[loHead - 1U] = lo;
+        if (hi) masks[hiHead - 1U] = hi;
+        heads[bucket] = loHead | (hiHead << 16U);
+    }
+    asc_syncthreads();
+    for (uint32_t slot = threadIdx.x; slot < capacity; slot += kPlanThreads) {
         const int32_t token = residentTokens[slot];
         uint32_t encoded = token >= stableEnd ? kResidentInvalidFlag : 0U;
         if (token >= 0 && token < stableEnd) {
-            const uint32_t bucket = static_cast<uint32_t>(token) >> bucketShift;
-            const uint32_t begin = directory[bucket];
-            const uint32_t end = directory[bucket + 1U];
-            const uint32_t uid = begin + LowerBoundToken(uniqueTokens + begin, end - begin, token);
-            if (uid < end && uniqueTokens[uid] == token) {
-                encoded = kResidentHitFlag | uid;
+            const uint32_t key = token, pair = heads[key >> 6U];
+            const uint32_t head = (pair >> ((key & 32U) ? 16U : 0U)) & 65535U;
+            if (head) {
+                const uint32_t mask = masks[head - 1U], bit = 1U << (key & 31U);
+                if (mask & bit) encoded = kResidentHitFlag | (head - 1U + __popc(mask & (bit - 1U)));
             }
         }
         slotLookup[slot] = static_cast<uint16_t>(encoded);
     }
-    asc_syncthreads(); // All index reads complete before the shared workspace is reused.
+    asc_syncthreads();
 }
 
 // Classify resident slots and select the last matching slot in LRU order.
@@ -563,13 +482,13 @@ __simt_callee__ __aicore__ inline void ClassifyResidentSlots(const PlanBuffers &
     if (stableEnd > buffers.maxToken) {
         stableEnd = buffers.maxToken;
     }
-    auto *slotLookup = ResidentSlotLookup(slotAssignments, buffers.maxToken);
+    auto *slotLookup = ResidentSlotLookup(slotAssignments, buffers.maxToken, capacity);
     const auto *residentTokens = buffers.slotToToken + slotBase;
     if (buffers.maxToken <= kResidentBitmapLimit) {
         LookupResidentsByBitmap(residentTokens, uniqueTokens, slotAssignments, slotLookup, capacity, uniqueCount,
                                 buffers.maxToken, stableEnd);
     } else {
-        LookupResidentsByDirectory(residentTokens, uniqueTokens, slotAssignments, slotLookup, capacity, uniqueCount,
+        LookupResidentsByCompactBitmap(residentTokens, uniqueTokens, slotAssignments, slotLookup, capacity, uniqueCount,
                                    buffers.maxToken, stableEnd);
     }
     for (uint32_t i = thread; i < uniqueCount; i += kPlanThreads) {
@@ -824,14 +743,13 @@ __simd_vf__ inline void AssignMissSlots(__ubuf__ int32_t *data, __ubuf__ int32_t
 // MTE3 consumer of the LRU and descriptor tails staged in UB by SIMT.
 __aicore__ inline void CopyStagedOutputs(AscendC::TPipe &pipe, AscendC::LocalTensor<int32_t> local,
                                          __ubuf__ int32_t *groupControl, int64_t first, uint32_t topk,
-                                         uint32_t capacity, GM_ADDR lruSlots, GM_ADDR missTokens, GM_ADDR missSlots)
+                                         uint32_t capacity, GM_ADDR lruSlots, GM_ADDR missTokens, GM_ADDR missSlots, bool copyLru = true, uint32_t descriptorSource = 0U)
 {
     const uint32_t descriptorTailCount = static_cast<uint32_t>(groupControl[kDescriptorTailCount]),
                    misses = static_cast<uint32_t>(groupControl[kDescriptorCount]);
     const uint32_t uniqueOffset = kScanStorageWords + kGroupControlWords + capacity / 2U;
     const uint32_t ownerOffset = uniqueOffset + capacity;
     AscendC::GlobalTensor<int32_t> lru, missTokenOutput, missSlotOutput;
-    lru.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(lruSlots) + first * capacity, capacity);
     const int64_t tail = first * static_cast<int64_t>(topk) + misses;
     missTokenOutput.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(missTokens) + tail, descriptorTailCount);
     missSlotOutput.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(missSlots) + tail, descriptorTailCount);
@@ -841,11 +759,15 @@ __aicore__ inline void CopyStagedOutputs(AscendC::TPipe &pipe, AscendC::LocalTen
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(ready);
     pipe.ReleaseEventID<AscendC::HardEvent::V_MTE3>(ready);
     AscendC::DataCopyExtParams lruCopy(1, capacity * 4U, 0, 0, 0);
-    AscendC::DataCopyPad(lru, local[ownerOffset], lruCopy);
+    if (copyLru) {
+        lru.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(lruSlots) + first * capacity, capacity);
+        AscendC::DataCopyPad(lru, local[ownerOffset], lruCopy);
+    }
     if (descriptorTailCount) {
         AscendC::DataCopyExtParams tailCopy(1, descriptorTailCount * 4U, 0, 0, 0);
-        AscendC::DataCopyPad(missTokenOutput, local[uniqueOffset], tailCopy);
-        AscendC::DataCopyPad(missSlotOutput, local[uniqueOffset], tailCopy);
+        const uint32_t source = descriptorSource == 0U ? uniqueOffset : descriptorSource;
+        AscendC::DataCopyPad(missTokenOutput, local[source], tailCopy);
+        AscendC::DataCopyPad(missSlotOutput, local[source], tailCopy);
     }
     // Both sources stay intact until ALL output copies finish. Includes the group
     // tail and kernel tail; no next VF/group may reuse these UB regions early.
@@ -900,7 +822,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void ReclaimRedundantSl
     // until all lanes have read it, using these two disjoint scratch buffers.
     auto *keptHits = reinterpret_cast<__ubuf__ uint16_t *>(uidToSlot + kLruFlagsWordOffset);
     auto *reclaimedSlots = reinterpret_cast<__ubuf__ uint16_t *>(uidToSlot + kReclaimedSlotsWordOffset);
-    const auto *slotToUid = ResidentSlotLookup(uidToSlot, maxToken);
+    const auto *slotToUid = ResidentSlotLookup(uidToSlot, maxToken, capacity);
 
     uint32_t scanBank = 0;
     uint32_t redundantCount = 0;
@@ -966,6 +888,10 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void ReclaimRedundantSl
     asc_syncthreads();
 }
 
+} // namespace sparse_plan
+#include "sparse_kv_plan_wide_fallback.h"
+namespace sparse_plan {
+
 // Request scheduling and hardware merge.
 
 __aicore__ inline void WaitForVector(AscendC::TPipe &pipe)
@@ -1011,6 +937,167 @@ __aicore__ inline __ubuf__ int32_t *MergePackedQueries(AscendC::TPipe &pipe, Asc
     return records;
 }
 
+template <uint32_t Rows>
+__aicore__ inline bool CanStageRangeResidents(const __ubuf__ int32_t *tokens, uint32_t uniqueCount)
+{
+    using namespace dual_aiv;
+    using Layout = RangeLayout<Rows>;
+    if (uniqueCount == 0) {
+        return false;
+    }
+    const uint32_t buckets = (tokens[uniqueCount - 1] >> 6U) - (tokens[0] >> 6U) + 1U;
+    const uint32_t indexWords = buckets + uniqueCount;
+    // A range too wide for the packed index uses binary search and needs no index storage.
+    return indexWords > Layout::kWorkEnd - Layout::kLookupOffset || indexWords <= Layout::kStagedResidents - Layout::kLookupOffset;
+}
+
+template <uint32_t Rows>
+__aicore__ inline void SummarizeRangeResidents(AscendC::TPipe &pipe, AscendC::LocalTensor<int32_t> local,
+                                               __ubuf__ int32_t *scan, __gm__ int32_t *residents,
+                                               const __gm__ int32_t *lru, int32_t stable, bool reset)
+{
+    using namespace dual_aiv;
+    using Layout = RangeLayout<Rows>;
+    if (reset || !CanStageRangeResidents<Rows>(scan + Layout::kUniqueOffset, scan[kScanStorageWords + kUniqueCount])) {
+        asc_vf_call<ClassifyResidentsFromGm<Rows>>(dim3(kPlanThreads), scan, residents, lru, stable, reset);
+        return;
+    }
+
+    // The DMA destination is beyond the live index. Only the LRU scan reads this copy.
+    Fence<AscendC::HardEvent::V_MTE2>(pipe);
+    AscendC::GlobalTensor<int32_t> source;
+    source.SetGlobalBuffer(residents, Layout::kSlots);
+    AscendC::DataCopy(local[Layout::kStagedResidents], source, Layout::kSlots);
+    const auto ready = pipe.AllocEventID<AscendC::HardEvent::MTE2_V>();
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(ready);
+    asc_vf_call<PrepareStagedRangeIndex<Rows>>(dim3(kPlanThreads), scan);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(ready);
+    pipe.ReleaseEventID<AscendC::HardEvent::MTE2_V>(ready);
+    asc_vf_call<ClassifyStagedResidents<Rows>>(dim3(kPlanThreads), scan, lru, stable);
+}
+
+template <uint32_t Rows>
+__aicore__ inline void MergeTokenRange(AscendC::TPipe &pipe, AscendC::LocalTensor<float> mergeStorage,
+                                       __ubuf__ int32_t *scan)
+{
+    using namespace dual_aiv;
+    using Layout = RangeLayout<Rows>;
+    auto *control = scan + kScanStorageWords;
+    const uint32_t active = control[kActiveSourceCount];
+    if (active == 0U)
+        return;
+    auto *records = scan + Layout::kMergeOffset;
+    if (active > 1U) {
+        uint32_t offsets[4] = {}, consumed[4] = {};
+        uint16_t lengths[4] = {};
+        for (uint32_t row = 0; row < active; ++row) {
+            offsets[row] = control[kSourceRow + row];
+            lengths[row] = control[kSourceLength + row];
+        }
+        const uint32_t out = control[kMergeOutputOffset];
+        AscendC::MrgSortSrcList<float> lists{
+            mergeStorage[Layout::kMergeOffset + offsets[0]], mergeStorage[Layout::kMergeOffset + offsets[1]],
+            mergeStorage[Layout::kMergeOffset + offsets[2]], mergeStorage[Layout::kMergeOffset + offsets[3]]};
+        AscendC::MrgSort<float, false>(mergeStorage[Layout::kMergeOffset + out], lists, lengths, consumed,
+                                       static_cast<uint16_t>((1U << active) - 1U), 1);
+        WaitForVector(pipe);
+        PublishScalarToVector(pipe);
+        records += out;
+    }
+    asc_vf_call<DeduplicateMergePacket>(records, scan + kQueryMapOffset, control,
+                                        static_cast<uint32_t>(control[kMergeRecordCount]), Rows * kTopK, Layout::kSlots, Layout::kSlots / 2U);
+    WaitForVector(pipe);
+}
+
+template <uint32_t Rows>
+__aicore__ inline int32_t RunPairedRequest(AscendC::TPipe &pipe, AscendC::LocalTensor<int32_t> local,
+                                           AscendC::LocalTensor<float> mergeStorage, const PlanBuffers &buffers,
+                                           int64_t first, bool upperRange, bool sameNeighbor, __gm__ int32_t *exchange)
+{
+    using namespace dual_aiv;
+    using Layout = RangeLayout<Rows>;
+    auto *scan = reinterpret_cast<__ubuf__ int32_t *>(local.GetPhyAddr());
+    auto *control = scan + kScanStorageWords;
+    asc_vf_call<PrepareQueryGroupVf<Rows>>(dim3(kPlanThreads), control, scan + kQueryMapOffset, buffers.topkIndices,
+                                     buffers.visibleSeqLens, buffers.tokenToReq, first, first + Rows, kTopK, Layout::kSlots,
+                                     buffers.maxToken, buffers.maxRequests, upperRange);
+    WaitForVector(pipe);
+    if (sameNeighbor || control[kGroupStatus] != kGroupReady) {
+        // Other requests in this wave still exchange their cache summaries.
+        AscendC::SyncAll<true>();
+        return kGroupRejected;
+    }
+    const int64_t requestId = buffers.reqIds[buffers.tokenToReq[first]];
+    const bool reset = buffers.rowModes[first] != (Rows == 1U ? kSingleRow : kSharedLeader) || buffers.lastReqIds[first] != requestId;
+    if constexpr (Rows == 1U) {
+        if (reset) {
+            // Pair members must observe the previous identity before either writes the new state.
+            AscendC::SyncAll<true>();
+            asc_vf_call<CommitColdSingleRow>(dim3(kPlanThreads), buffers, first, requestId,
+                                             control[kValidBegin], control[kValidEnd], upperRange);
+            WaitForVector(pipe);
+            control[kDescriptorTailCount] = 0;
+            return kGroupCommitted;
+        }
+        asc_vf_call<SliceSingleRow>(dim3(kPlanThreads), scan, buffers.topkIndices + first * kTopK, upperRange);
+        WaitForVector(pipe);
+    } else {
+        MergeTokenRange<Rows>(pipe, mergeStorage, scan);
+    }
+    auto *residents = buffers.slotToToken + first * Layout::kSlots;
+    auto *lru = buffers.lruSlots + first * Layout::kSlots;
+    int32_t stable = buffers.maxToken;
+    for (uint32_t row = 0; row < Rows; ++row) {
+        const int32_t prefix = buffers.stablePrefixLens[first + row];
+        if (prefix < stable)
+            stable = prefix;
+    }
+    if (stable < 0)
+        stable = 0;
+    SummarizeRangeResidents<Rows>(pipe, local, scan, residents, lru, stable, reset);
+    const uint32_t count = reset ? kHeaderWords : Layout::kSummaryWords;
+    WriteWords(pipe, exchange + (upperRange ? dual_aiv::kSummaryWords : 0U), local[Layout::kLocalSummary], count);
+    AscendC::SyncAll<true>();
+    ReadWords(pipe, local[Layout::kPeerSummary], exchange + (upperRange ? 0U : dual_aiv::kSummaryWords), count);
+    asc_vf_call<CommitRange<Rows>>(dim3(kPlanThreads), scan, first, upperRange, reset, requestId, buffers);
+    WaitForVector(pipe);
+    const int32_t status = control[kGroupStatus];
+    if (status == kGroupCommitted && (reset || upperRange)) {
+        // On reset each AIV produces half the LRU. On reuse the upper AIV owns the full update.
+        const uint32_t offset = reset && upperRange ? Layout::kSlots / 2U : 0U;
+        WriteWords(pipe, lru + offset, local[Layout::kLruOutput + offset], reset ? Layout::kSlots / 2U : Layout::kSlots);
+    }
+    return status;
+}
+
+} // namespace sparse_plan
+
+#include "sparse_kv_plan_wide_team.h"
+
+namespace sparse_plan {
+__aicore__ inline int32_t RunNarrowPairedRequest(AscendC::TPipe &pipe, AscendC::LocalTensor<int32_t> local,
+    AscendC::LocalTensor<float> mergeStorage, const PlanBuffers &buffers, int64_t first, uint32_t rows,
+    bool upperRange, bool sameNeighbor, __gm__ int32_t *exchange)
+{
+    switch (rows) {
+        case 1U: return RunPairedRequest<1U>(pipe, local, mergeStorage, buffers, first, upperRange, sameNeighbor, exchange);
+        case 2U: return RunPairedRequest<2U>(pipe, local, mergeStorage, buffers, first, upperRange, sameNeighbor, exchange);
+        case 3U: return RunPairedRequest<3U>(pipe, local, mergeStorage, buffers, first, upperRange, sameNeighbor, exchange);
+        case 4U: return RunPairedRequest<4U>(pipe, local, mergeStorage, buffers, first, upperRange, sameNeighbor, exchange);
+    }
+    return kGroupRejected;
+}
+
+__aicore__ inline void InitializeGroupStatus(__gm__ int32_t *errors, int64_t first, int64_t rows,
+                                             int32_t leaderStatus = INT32_MAX)
+{
+    AscendC::WriteGmBypassDCache<int32_t>(errors + first, leaderStatus);
+    for (int64_t row = first + 1; row < first + rows; ++row) {
+        AscendC::WriteGmBypassDCache<int32_t>(errors + row, INT32_MAX);
+    }
+}
+
+template <bool cooperative>
 __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_ADDR stablePrefixLens,
                                       GM_ADDR visibleSeqLens, GM_ADDR tokenToReq, GM_ADDR activeRows,
                                       GM_ADDR lastReqIds, GM_ADDR slotToToken, GM_ADDR lruSlots, GM_ADDR currentSlots,
@@ -1038,15 +1125,14 @@ __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_AD
     auto local = storage.Get<int32_t>();
     auto *scan = reinterpret_cast<__ubuf__ int32_t *>(local.GetPhyAddr());
     auto *groupControl = scan + kScanStorageWords;
-    // The Host accepts only 1, 2 or 4 allocated rows per request. A partial
+    // The Host accepts only one to eight allocated rows per request. A partial
     // active request group is an input error. An inactive trailing group is OK.
-    const int64_t rowsPerRequest =
-        planTiling.capacity == 8192U ? 4 : (planTiling.maxRows == planTiling.maxRequests ? 1 : 2);
+    const int64_t rowsPerRequest = planTiling.maxRows / planTiling.maxRequests;
     auto *requestIndices = reinterpret_cast<const __gm__ int32_t *>(tokenToReq);
     auto *errors = reinterpret_cast<__gm__ int32_t *>(compactWorkspace);
-    if (requestedRows < 0 || requestedRows > planTiling.maxRows || (rows & (rowsPerRequest - 1)) != 0) {
-        if (blockIndex == 0) {
-            errors[0] = -1;
+    if (requestedRows < 0 || requestedRows > planTiling.maxRows || (rows % rowsPerRequest) != 0) {
+        for (int64_t group = blockIndex; group < planTiling.maxRequests; group += blockCount) {
+            InitializeGroupStatus(errors, group * rowsPerRequest, rowsPerRequest, group == 0 ? -1 : INT32_MAX);
         }
         return;
     }
@@ -1077,17 +1163,79 @@ __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_AD
     auto *groupData = groupControl + kGroupControlWords;
     const uint32_t packetOffset = kScanStorageWords + kGroupControlWords + mapWords + capacity;
     auto mergeStorage = storage.Get<float>();
-    for (int64_t first = blockIndex * rowsPerRequest; first < rows; first += blockCount * rowsPerRequest) {
+    if constexpr (cooperative) {
+        const uint32_t shards = blockCount / planTiling.maxRequests;
+        const uint32_t shard = blockIndex / planTiling.maxRequests;
+        const bool upperRange = blockIndex >= planTiling.maxRequests;
+        const int64_t group = blockIndex % planTiling.maxRequests;
+        const int64_t first = group * rowsPerRequest;
+        if (!upperRange) {
+            InitializeGroupStatus(errors, first, rowsPerRequest);
+        }
+        // Every block reaches the same barrier, including inactive pairs and rejected requests.
+        if (first >= rows) {
+            AscendC::SyncAll<true>();
+            return;
+        }
+        const int32_t request = requestIndices[first];
+        const bool sameNeighbor = (first > 0 && requestIndices[first - 1] == request) ||
+                                  (first + rowsPerRequest < rows && requestIndices[first + rowsPerRequest] == request);
+        const bool useRangePlan = rowsPerRequest > 4 || shards == wide_pair::kMaxShards;
+        const uint32_t exchangeWords =
+            useRangePlan ? shards * (wide_pair::kHeader + capacity / kWarpSize) : 2U * dual_aiv::kSummaryWords;
+        auto *exchange = errors + ((planTiling.maxRows + 7) & ~int64_t{7}) + group * exchangeWords;
+        const int32_t result =
+            useRangePlan ?
+                wide_pair::Run(pipe, local, buffers, first, rowsPerRequest, shard, shards, sameNeighbor, exchange) :
+                RunNarrowPairedRequest(pipe, local, mergeStorage, buffers, first, rowsPerRequest, upperRange,
+                                       sameNeighbor, exchange);
+        if (!useRangePlan && result == kGroupCommitted && !upperRange && groupControl[kDescriptorTailCount] != 0) {
+            CopyStagedOutputs(pipe, local, groupControl, first, topk, capacity, lruSlots, missTokens, missSlots, false);
+        }
+        if (result == kGroupRejected && !upperRange) {
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+            AscendC::WriteGmBypassDCache<int32_t>(errors + first, -1);
+        }
+        // No cache write precedes the shortage check. One AIV can safely replay this request.
+        if (upperRange || result != kNeedsReclaim) {
+            return;
+        }
+    }
+    for (int64_t first = blockIndex * rowsPerRequest; first < planTiling.maxRows; first += blockCount * rowsPerRequest) {
+        if constexpr (!cooperative) {
+            InitializeGroupStatus(errors, first, rowsPerRequest);
+        }
+        if (first >= rows) {
+            continue;
+        }
         const int64_t end = first + rowsPerRequest;
         const int32_t request = requestIndices[first];
         if ((first > 0 && requestIndices[first - 1] == request) || (end < rows && requestIndices[end] == request)) {
-            errors[first] = -1;
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+            AscendC::WriteGmBypassDCache<int32_t>(errors + first, -1);
             continue;
         }
-        asc_vf_call<PrepareQueryGroupVf>(dim3(kPlanThreads), groupControl, groupData, buffers.topkIndices,
+        asc_vf_call<PrepareQueryGroupVf<>>(dim3(kPlanThreads), groupControl, groupData, buffers.topkIndices,
                                          buffers.visibleSeqLens, buffers.tokenToReq, first, end, topk, capacity,
-                                         buffers.maxToken, buffers.maxRequests);
+                                         buffers.maxToken, buffers.maxRequests, false);
         WaitForVector(pipe);
+        if (rowsPerRequest > 4) {
+            if (groupControl[kGroupStatus] == kGroupReady) {
+                asc_vf_call<PlanWideGroupVf>(dim3(kPlanThreads), buffers, first, end, scan, groupControl, groupData);
+                WaitForVector(pipe);
+            }
+            if (groupControl[kGroupStatus] == kGroupReady) {
+                asc_vf_call<CommitHotPlanVf>(dim3(kPlanThreads), buffers, first, end, groupControl, groupData);
+                WaitForVector(pipe);
+            }
+            if (groupControl[kGroupStatus] == kGroupCommitted) {
+                CopyStagedOutputs(pipe, local, groupControl, first, topk, capacity, lruSlots, missTokens, missSlots);
+            } else {
+                AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+                AscendC::WriteGmBypassDCache<int32_t>(errors + first, -1);
+            }
+            continue;
+        }
         if (groupControl[kGroupStatus] == kGroupReady && groupControl[kNeedsQueryPacking]) {
             asc_vf_call<PackMergeInputsVf>(dim3(kPlanThreads), groupControl, scan + packetOffset, buffers.topkIndices,
                                            first, end, topk);
@@ -1119,12 +1267,13 @@ __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_AD
         if (groupControl[kGroupStatus] == kGroupCommitted) {
             CopyStagedOutputs(pipe, local, groupControl, first, topk, capacity, lruSlots, missTokens, missSlots);
         } else {
-            errors[first] = -1;
+            AscendC::DataSyncBarrier<AscendC::MemDsbT::DDR>();
+            AscendC::WriteGmBypassDCache<int32_t>(errors + first, -1);
         }
     }
 }
 
-} // namespace
+} // namespace sparse_plan
 
 extern "C" __global__ __aicore__ void sparse_kv_plan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_ADDR stablePrefixLens,
                                                      GM_ADDR visibleSeqLens, GM_ADDR tokenToReq, GM_ADDR activeRows,
@@ -1136,9 +1285,18 @@ extern "C" __global__ __aicore__ void sparse_kv_plan(GM_ADDR reqIds, GM_ADDR top
 {
     (void)workspace;
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    KERNEL_TASK_TYPE(1, KERNEL_TYPE_MIX_AIV_1_0);
     REGISTER_TILING_DEFAULT(SparseKvPlanTiling);
     AscendC::InitSocState();
-    RunOrderedPlan(reqIds, topkIndices, stablePrefixLens, visibleSeqLens, tokenToReq, activeRows, lastReqIds,
-                   slotToToken, lruSlots, currentSlots, missCount, missTokens, missSlots, compactWorkspace, rowModes,
-                   residentRows, residentBlockTable, tiling);
+    if (TILING_KEY_IS(1)) {
+        sparse_plan::RunOrderedPlan<true>(reqIds, topkIndices, stablePrefixLens, visibleSeqLens, tokenToReq,
+                                         activeRows, lastReqIds, slotToToken, lruSlots, currentSlots, missCount,
+                                         missTokens, missSlots, compactWorkspace, rowModes, residentRows,
+                                         residentBlockTable, tiling);
+    } else if (TILING_KEY_IS(0)) {
+        sparse_plan::RunOrderedPlan<false>(reqIds, topkIndices, stablePrefixLens, visibleSeqLens, tokenToReq,
+                                          activeRows, lastReqIds, slotToToken, lruSlots, currentSlots, missCount,
+                                          missTokens, missSlots, compactWorkspace, rowModes, residentRows,
+                                          residentBlockTable, tiling);
+    }
 }
