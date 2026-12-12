@@ -4,22 +4,24 @@
 
 #include <array>
 
-namespace {
+namespace
+{
 
-constexpr std::array<const char *, 6> kInputs{"req_ids",          "topk_indices", "stable_prefix_lens",
+constexpr std::array<const char*, 6> kInputs{"req_ids",          "topk_indices", "stable_prefix_lens",
                                              "visible_seq_lens", "token_to_req", "active_rows"};
-constexpr std::array<const char *, 11> kOutputs{
-    "last_req_ids", "slot_to_token", "lru_slots", "current_slots", "miss_count", "miss_tokens",
-    "miss_slots", "plan_workspace", "row_modes", "resident_rows", "resident_block_table"};
+constexpr std::array<const char*, 11> kOutputs{"last_req_ids", "slot_to_token", "lru_slots",           "current_slots",
+                                               "miss_count",   "miss_tokens",   "miss_slots",          "plan_workspace",
+                                               "row_modes",    "resident_rows", "resident_block_table"};
 
-}  // namespace
+} // namespace
 
-namespace ops {
+namespace ops
+{
 
 class SparseKvPlan : public OpDef
 {
 public:
-    explicit SparseKvPlan(const char *name) : OpDef(name)
+    explicit SparseKvPlan(const char* name) : OpDef(name)
     {
         for (size_t i = 0; i < kInputs.size(); ++i) {
             this->Input(kInputs[i])
@@ -52,4 +54,4 @@ public:
 };
 OP_ADD(SparseKvPlan);
 
-}  // namespace ops
+} // namespace ops

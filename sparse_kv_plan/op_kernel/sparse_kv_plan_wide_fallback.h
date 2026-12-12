@@ -2,7 +2,8 @@
 #ifndef SPARSE_KV_PLAN_WIDE_FALLBACK_H
 #define SPARSE_KV_PLAN_WIDE_FALLBACK_H
 
-namespace sparse_plan {
+namespace sparse_plan
+{
 // During lookup the adjacent unique-token and owner arrays form a 128 KiB bitmap.
 // The partition stores one 16-bit starting UID per 64 tokens (32 KiB at 1M).
 // Allocation reuses all three arrays after the last bitmap reader finishes.
@@ -13,8 +14,8 @@ constexpr uint32_t kDecisionsPerLane = kWideCapacity / kPlanThreads;
 static_assert(2U * kWideCapacity * kTokensPerBitmapWord == kLongContextLimit);
 static_assert(kWideCapacity < kPublishToken && kDecisionsPerLane == 32U);
 
-__simt_callee__ __aicore__ inline uint32_t WideTokenUid(const __ubuf__ uint32_t *bitmap,
-                                                        const __ubuf__ uint16_t *pairBase, uint32_t token)
+__simt_callee__ __aicore__ inline uint32_t WideTokenUid(const __ubuf__ uint32_t* bitmap,
+                                                        const __ubuf__ uint16_t* pairBase, uint32_t token)
 {
     const uint32_t word = token / kTokensPerBitmapWord;
     const uint32_t bit = 1U << (token % kTokensPerBitmapWord);
@@ -26,8 +27,8 @@ __simt_callee__ __aicore__ inline uint32_t WideTokenUid(const __ubuf__ uint32_t 
     return pairBase[word / 2U] + preceding + __popc(mask & (bit - 1U));
 }
 
-__simt_callee__ __aicore__ inline uint32_t RankWideBitmap(__ubuf__ int32_t *scan, const __ubuf__ uint32_t *bitmap,
-                                                          __ubuf__ uint16_t *pairBase, uint32_t pairs)
+__simt_callee__ __aicore__ inline uint32_t RankWideBitmap(__ubuf__ int32_t* scan, const __ubuf__ uint32_t* bitmap,
+                                                          __ubuf__ uint16_t* pairBase, uint32_t pairs)
 {
     const uint32_t stride = ((pairs + kPlanThreads - 1U) / kPlanThreads) | 1U;
     const uint32_t begin = stride * threadIdx.x;
@@ -45,8 +46,8 @@ __simt_callee__ __aicore__ inline uint32_t RankWideBitmap(__ubuf__ int32_t *scan
     return total;
 }
 
-__simt_callee__ __aicore__ inline void ClassifyWideResidents(const __gm__ int32_t *resident, int32_t stable,
-                                                             const __ubuf__ uint32_t *bitmap, __ubuf__ uint16_t *lookup)
+__simt_callee__ __aicore__ inline void ClassifyWideResidents(const __gm__ int32_t* resident, int32_t stable,
+                                                             const __ubuf__ uint32_t* bitmap, __ubuf__ uint16_t* lookup)
 {
     // Keep this lane's answers private until every lane has finished reading
     // the UID directory. The same UB then holds flags indexed by physical slot.
@@ -70,13 +71,13 @@ __simt_callee__ __aicore__ inline void ClassifyWideResidents(const __gm__ int32_
     }
 }
 
-__simt_callee__ __aicore__ inline uint32_t BuildWideIndex(const PlanBuffers &b, int64_t first, uint32_t rows,
-                                                          __ubuf__ int32_t *scan, const __ubuf__ int32_t *ctrl,
-                                                          __ubuf__ int32_t *unique, __ubuf__ uint16_t *queryToUid,
-                                                          __ubuf__ uint16_t *partition, bool reset)
+__simt_callee__ __aicore__ inline uint32_t BuildWideIndex(const PlanBuffers& b, int64_t first, uint32_t rows,
+                                                          __ubuf__ int32_t* scan, const __ubuf__ int32_t* ctrl,
+                                                          __ubuf__ int32_t* unique, __ubuf__ uint16_t* queryToUid,
+                                                          __ubuf__ uint16_t* partition, bool reset)
 {
-    const auto *query = b.topkIndices + first * kWideTopK;
-    auto *bitmap = reinterpret_cast<__ubuf__ uint32_t *>(unique);
+    const auto* query = b.topkIndices + first * kWideTopK;
+    auto* bitmap = reinterpret_cast<__ubuf__ uint32_t*>(unique);
     const uint32_t pairs = (static_cast<uint32_t>(b.maxToken) + 63U) / 64U;
     for (uint32_t word = threadIdx.x; word < 2U * pairs; word += kPlanThreads) {
         bitmap[word] = 0U;
@@ -124,7 +125,7 @@ __simt_callee__ __aicore__ inline uint32_t BuildWideIndex(const PlanBuffers &b, 
 
 // Each warp owns consecutive LRU positions. Each lane records 32 decisions in
 // a register, allowing the lookup array to become the partition without a GM spill.
-__simt_callee__ __aicore__ inline uint32_t WideWarpBase(__ubuf__ int32_t *scan, uint32_t bits, int32_t &total)
+__simt_callee__ __aicore__ inline uint32_t WideWarpBase(__ubuf__ int32_t* scan, uint32_t bits, int32_t& total)
 {
     const int32_t prefix = ExclusiveCountScan(scan, __popc(bits), threadIdx.x, total);
     const uint32_t warpBase = asc_shfl(prefix, 0, kWarpSize);
@@ -132,7 +133,7 @@ __simt_callee__ __aicore__ inline uint32_t WideWarpBase(__ubuf__ int32_t *scan, 
     return warpBase;
 }
 
-__simt_callee__ __aicore__ inline uint32_t WideLaneRank(bool selected, uint32_t lane, uint32_t &next)
+__simt_callee__ __aicore__ inline uint32_t WideLaneRank(bool selected, uint32_t lane, uint32_t& next)
 {
     const uint32_t votes = asc_ballot(selected);
     const uint32_t rank = next + __popc(votes & ((1U << lane) - 1U));
@@ -140,13 +141,13 @@ __simt_callee__ __aicore__ inline uint32_t WideLaneRank(bool selected, uint32_t 
     return rank;
 }
 
-__simt_callee__ __aicore__ inline void AllocateWideSlots(const PlanBuffers &b, int64_t first, uint32_t used,
-                                                         __ubuf__ int32_t *scan, __ubuf__ int32_t *ctrl,
-                                                         __ubuf__ int32_t *owner, __ubuf__ uint16_t *partition)
+__simt_callee__ __aicore__ inline void AllocateWideSlots(const PlanBuffers& b, int64_t first, uint32_t used,
+                                                         __ubuf__ int32_t* scan, __ubuf__ int32_t* ctrl,
+                                                         __ubuf__ int32_t* owner, __ubuf__ uint16_t* partition)
 {
     const uint32_t lane = threadIdx.x % kWarpSize;
     const uint32_t begin = (threadIdx.x / kWarpSize) * (kWideCapacity / kWarpsPerBlock) + lane;
-    const auto *lru = b.lruSlots + first * b.capacity;
+    const auto* lru = b.lruSlots + first * b.capacity;
     for (uint32_t uid = threadIdx.x; uid < used; uid += kPlanThreads) {
         owner[uid] = -1;
     }
@@ -232,14 +233,14 @@ __simt_callee__ __aicore__ inline void AllocateWideSlots(const PlanBuffers &b, i
 }
 
 __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void PlanWideGroupVf(PlanBuffers b, int64_t first, int64_t end,
-                                                                              __ubuf__ int32_t *scan,
-                                                                              __ubuf__ int32_t *ctrl,
-                                                                              __ubuf__ int32_t *data)
+                                                                              __ubuf__ int32_t* scan,
+                                                                              __ubuf__ int32_t* ctrl,
+                                                                              __ubuf__ int32_t* data)
 {
-    auto *map = reinterpret_cast<__ubuf__ uint16_t *>(data);
-    auto *unique = data + b.capacity / 2U;
-    auto *owner = unique + b.capacity;
-    auto *partition = reinterpret_cast<__ubuf__ uint16_t *>(owner + b.capacity);
+    auto* map = reinterpret_cast<__ubuf__ uint16_t*>(data);
+    auto* unique = data + b.capacity / 2U;
+    auto* owner = unique + b.capacity;
+    auto* partition = reinterpret_cast<__ubuf__ uint16_t*>(owner + b.capacity);
     const bool reset = b.rowModes[first] != kSharedLeader || b.lastReqIds[first] != b.reqIds[b.tokenToReq[first]];
     const uint32_t used = BuildWideIndex(b, first, end - first, scan, ctrl, unique, map, partition, reset);
     if (threadIdx.x == 0U) {

@@ -14,8 +14,10 @@
 #include "simt_api/device_warp_functions.h"
 #include "simt_api/device_functions.h"
 #include "sparse_kv_plan_tiling.h"
+#include "sparse_kv_plan_merge_sources.h"
 
-namespace sparse_plan {
+namespace sparse_plan
+{
 // Request buffers and unified-buffer layout.
 using sparse_kv_plan_config::kPlanThreads;
 using sparse_kv_plan_config::kBaselineBitmapTokens;
@@ -44,7 +46,7 @@ enum RowMode : int32_t {
     kSharedLeader = 1,
     kSharedFollower = 2,
 };
-__simt_callee__ __aicore__ inline uint32_t ResidentPageCount(const PlanBuffers &buffers)
+__simt_callee__ __aicore__ inline uint32_t ResidentPageCount(const PlanBuffers& buffers)
 {
     const uint32_t blockSize = static_cast<uint32_t>(buffers.blockSize);
     if ((blockSize & (blockSize - 1U)) != 0U) {
@@ -57,23 +59,9 @@ __simt_callee__ __aicore__ inline uint32_t ResidentPageCount(const PlanBuffers &
     return buffers.capacity >> shift;
 }
 
-template <typename P>
-__simt_callee__ __aicore__ inline uint32_t LowerBoundToken(P p, uint32_t n, int32_t token)
-{
-    uint32_t lo = 0, hi = n;
-    while (lo < hi) {
-        uint32_t mid = lo + ((hi - lo) >> 1U);
-        if (p[mid] < token) {
-            lo = mid + 1U;
-        } else {
-            hi = mid;
-        }
-    }
-    return lo;
-}
 // Return the exclusive prefix of a per-lane count and broadcast the block total.
-__simt_callee__ __aicore__ inline int32_t ExclusiveCountScan(__ubuf__ int32_t *warpTotals, int32_t value,
-                                                             uint32_t thread, int32_t &total)
+__simt_callee__ __aicore__ inline int32_t ExclusiveCountScan(__ubuf__ int32_t* warpTotals, int32_t value,
+                                                             uint32_t thread, int32_t& total)
 {
     uint32_t lane = thread % kWarpSize, warp = thread / kWarpSize;
     int32_t inclusive = value;
@@ -130,7 +118,7 @@ constexpr uint32_t kLruFlagsWordOffset = 12288U;
 constexpr uint32_t kReclaimedSlotsWordOffset = 16384U;
 constexpr uint32_t kSlotOwnerMask = UINT16_MAX;
 constexpr uint32_t kOwnerRankShift = 16U;
-constexpr uint32_t kPackedSlotIndexMask = 0x3fffU;
+constexpr uint32_t kPackedSlotIndexMask = 0x3FFFU;
 constexpr uint32_t kResidentHitFlag = 0x4000U;
 constexpr uint32_t kResidentInvalidFlag = 0x8000U;
 constexpr uint32_t kPartitionInvalidFlag = 0x4000U;
@@ -138,10 +126,8 @@ constexpr uint32_t kMissOwnerFlag = 0x40000000U;
 
 constexpr int32_t kNeedsReclaim = -2;
 constexpr uint32_t kDefaultBitmapWords = kBaselineBitmapTokens / kTokensPerBitmapWord;
-constexpr uint32_t kResidentDirectoryBins = 1024U;
 static_assert(2U * kDefaultBitmapWords + 4096U / 2U <= sparse_kv_plan_config::kTwoWayMergeWorkspaceWords);
 static_assert(2U * kDefaultBitmapWords + 8192U / 2U <= sparse_kv_plan_config::kFourWayMergeWorkspaceWords);
-static_assert(kResidentDirectoryBins + 1U <= 2U * kDefaultBitmapWords);
 // For the largest cache, the partition ends where the two reclaim buffers begin.
 // The reclaim buffers are disjoint from the slot lookup that remains live.
 static_assert(8192U + 8192U / 2U <= kLruFlagsWordOffset);
@@ -151,7 +137,8 @@ static_assert(kReclaimedSlotsWordOffset + 8192U / 2U <= 2U * kDefaultBitmapWords
 } // namespace sparse_plan
 
 // Two-AIV collaboration helpers and exchange protocol.
-namespace sparse_plan::dual_aiv {
+namespace sparse_plan::dual_aiv
+{
 // Both ranges must finish classifying the old cache before either commits writes.
 // Each summary contains counts and one hit bit per position in the shared LRU order.
 constexpr uint32_t kTopK = 2048U;
@@ -177,7 +164,9 @@ struct RangeLayout {
     static constexpr uint32_t kMissBits = kHitPrefix + kWordCount;
     static constexpr uint32_t kMissPrefix = kMissBits + kWordCount;
     static constexpr uint32_t kLruOutput = kMissPrefix + kWordCount;
-    static constexpr uint32_t kWorkEnd = kMergeOffset + (Rows <= 2U ? sparse_kv_plan_config::kTwoWayMergeWorkspaceWords : sparse_kv_plan_config::kFourWayMergeWorkspaceWords);
+    static constexpr uint32_t kWorkEnd = kMergeOffset + (Rows <= 2U
+                                                             ? sparse_kv_plan_config::kTwoWayMergeWorkspaceWords
+                                                             : sparse_kv_plan_config::kFourWayMergeWorkspaceWords);
     static_assert(kWordCount <= kPlanThreads);
     static_assert(kLruOutput + kSlots <= kWorkEnd);
     static_assert(2U * kSummaryWords + kHeaderWords <= kSlots / 2U);
@@ -195,8 +184,10 @@ enum Header : uint32_t {
 
 // On reset the visible token rank is also its assigned slot. Each AIV owns
 // disjoint halves of all four outputs and of the new cache state.
-__simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void CommitColdSingleRow(
-    const PlanBuffers buffers, int64_t first, int64_t requestId, uint32_t begin, uint32_t end, bool upperRange)
+__simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void CommitColdSingleRow(const PlanBuffers buffers,
+                                                                                  int64_t first, int64_t requestId,
+                                                                                  uint32_t begin, uint32_t end,
+                                                                                  bool upperRange)
 {
     constexpr uint32_t slots = RangeLayout<1U>::kSlots;
     const uint32_t thread = threadIdx.x;
@@ -237,19 +228,20 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void CommitColdSingleRo
 }
 
 // A single sorted row is already unique. Each AIV can take half by position.
-__simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void SliceSingleRow(
-    __ubuf__ int32_t *scan, const __gm__ int32_t *query, bool upperRange)
+__simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void SliceSingleRow(__ubuf__ int32_t* scan,
+                                                                             const __gm__ int32_t* query,
+                                                                             bool upperRange)
 {
     using Layout = RangeLayout<1U>;
-    auto *control = scan + kScanStorageWords;
+    auto* control = scan + kScanStorageWords;
     const uint32_t lo = control[kValidBegin], hi = control[kValidEnd], mid = lo + (hi - lo) / 2U;
     const uint32_t begin = upperRange ? mid : lo, end = upperRange ? hi : mid;
     if (threadIdx.x == 0U) {
         control[kRowSplit] = mid;
         control[kUniqueCount] = end - begin;
     }
-    auto *map = reinterpret_cast<__ubuf__ uint16_t *>(scan + kQueryMapOffset);
-    auto *tokens = scan + Layout::kUniqueOffset;
+    auto* map = reinterpret_cast<__ubuf__ uint16_t*>(scan + kQueryMapOffset);
+    auto* tokens = scan + Layout::kUniqueOffset;
     for (uint32_t i = threadIdx.x; i < end - begin; i += kPlanThreads) {
         map[begin + i] = static_cast<uint16_t>(i);
         tokens[i] = query[begin + i];
@@ -257,13 +249,12 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void SliceSingleRow(
 }
 
 template <uint32_t Rows>
-__simt_callee__ __aicore__ inline void PackTokenRange(__ubuf__ int32_t *scan,
-                                                                             const __gm__ int32_t *topk,
-                                                                             bool upperRange)
+__simt_callee__ __aicore__ inline void PackTokenRange(__ubuf__ int32_t* scan, const __gm__ int32_t* topk,
+                                                      bool upperRange)
 {
     using Layout = RangeLayout<Rows>;
-    auto *control = scan + kScanStorageWords;
-    auto *packet = scan + Layout::kMergeOffset;
+    auto* control = scan + kScanStorageWords;
+    auto* packet = scan + Layout::kMergeOffset;
     const uint32_t thread = threadIdx.x;
     if (thread == 0U) {
         int32_t midpoints[Rows];
@@ -316,8 +307,8 @@ __simt_callee__ __aicore__ inline void PackTokenRange(__ubuf__ int32_t *scan,
     }
     const uint32_t begin = control[upperRange ? kRowSplit + row : kValidBegin + row];
     const uint32_t end = control[upperRange ? kValidEnd + row : kRowSplit + row];
-    auto *dst = packet + control[kRowPacketOffset + row];
-    auto *scores = reinterpret_cast<__ubuf__ float *>(dst);
+    auto* dst = packet + control[kRowPacketOffset + row];
+    auto* scores = reinterpret_cast<__ubuf__ float*>(dst);
     for (uint32_t pos = begin + thread % lanes; pos < end; pos += lanes) {
         const uint32_t qid = row * kTopK + pos, index = 2U * (pos - begin);
         scores[index] = -static_cast<float>(topk[qid]);
@@ -332,7 +323,7 @@ struct RangeIndexLayout {
 };
 
 template <uint32_t Rows>
-__simt_callee__ __aicore__ inline RangeIndexLayout GetRangeIndexLayout(const __ubuf__ int32_t *tokens, uint32_t count)
+__simt_callee__ __aicore__ inline RangeIndexLayout GetRangeIndexLayout(const __ubuf__ int32_t* tokens, uint32_t count)
 {
     using Layout = RangeLayout<Rows>;
     const int32_t first = count == 0U ? 0 : tokens[0];
@@ -342,8 +333,7 @@ __simt_callee__ __aicore__ inline RangeIndexLayout GetRangeIndexLayout(const __u
     return {first, last, firstBucket, buckets, buckets + count <= Layout::kWorkEnd - Layout::kLookupOffset};
 }
 
-
-__simt_callee__ __aicore__ inline void InitializeRangeSummary(__ubuf__ int32_t *summary, uint32_t count, bool reset)
+__simt_callee__ __aicore__ inline void InitializeRangeSummary(__ubuf__ int32_t* summary, uint32_t count, bool reset)
 {
     const uint32_t field = threadIdx.x;
     if (field < kHeaderWords) {
@@ -353,15 +343,15 @@ __simt_callee__ __aicore__ inline void InitializeRangeSummary(__ubuf__ int32_t *
 
 // One packed pair of word heads per 64-token bucket. Each mask lives at its first UID.
 template <uint32_t Rows>
-__simt_callee__ __aicore__ inline void BuildRangeIndex(__ubuf__ int32_t *scan, uint32_t uniqueCount,
-                                                      const RangeIndexLayout &index)
+__simt_callee__ __aicore__ inline void BuildRangeIndex(__ubuf__ int32_t* scan, uint32_t uniqueCount,
+                                                       const RangeIndexLayout& index)
 {
     using Layout = RangeLayout<Rows>;
     const uint32_t thread = threadIdx.x;
-    const auto *uniqueTokens = scan + Layout::kUniqueOffset;
-    auto *owners = scan + Layout::kMergeOffset;
-    auto *heads = reinterpret_cast<__ubuf__ uint32_t *>(scan + Layout::kLookupOffset);
-    auto *masks = heads + index.buckets;
+    const auto* uniqueTokens = scan + Layout::kUniqueOffset;
+    auto* owners = scan + Layout::kMergeOffset;
+    auto* heads = reinterpret_cast<__ubuf__ uint32_t*>(scan + Layout::kLookupOffset);
+    auto* masks = heads + index.buckets;
     for (uint32_t uid = thread; uid < uniqueCount; uid += kPlanThreads)
         owners[uid] = -1;
     if (index.fits) {
@@ -400,19 +390,19 @@ __simt_callee__ __aicore__ inline void BuildRangeIndex(__ubuf__ int32_t *scan, u
 }
 
 template <uint32_t Rows, typename ResidentPtr>
-__simt_callee__ __aicore__ inline void ScanRangeResidents(__ubuf__ int32_t *scan, ResidentPtr resident,
-                                                          const __gm__ int32_t *lru, int32_t stable,
-                                                          uint32_t uniqueCount, const RangeIndexLayout &index)
+__simt_callee__ __aicore__ inline void ScanRangeResidents(__ubuf__ int32_t* scan, ResidentPtr resident,
+                                                          const __gm__ int32_t* lru, int32_t stable,
+                                                          uint32_t uniqueCount, const RangeIndexLayout& index)
 {
     using Layout = RangeLayout<Rows>;
     const uint32_t thread = threadIdx.x;
-    const auto *uniqueTokens = scan + Layout::kUniqueOffset;
-    auto *owners = scan + Layout::kMergeOffset;
-    auto *lruEntries = reinterpret_cast<__ubuf__ uint16_t *>(scan + Layout::kLru);
-    auto *summary = scan + Layout::kLocalSummary;
-    auto *hits = reinterpret_cast<__ubuf__ uint32_t *>(summary + kHeaderWords);
-    const auto *heads = reinterpret_cast<const __ubuf__ uint32_t *>(scan + Layout::kLookupOffset);
-    const auto *masks = heads + index.buckets;
+    const auto* uniqueTokens = scan + Layout::kUniqueOffset;
+    auto* owners = scan + Layout::kMergeOffset;
+    auto* lruEntries = reinterpret_cast<__ubuf__ uint16_t*>(scan + Layout::kLru);
+    auto* summary = scan + Layout::kLocalSummary;
+    auto* hits = reinterpret_cast<__ubuf__ uint32_t*>(summary + kHeaderWords);
+    const auto* heads = reinterpret_cast<const __ubuf__ uint32_t*>(scan + Layout::kLookupOffset);
+    const auto* masks = heads + index.buckets;
     for (uint32_t base = 0; base < Layout::kSlots; base += kPlanThreads) {
         const uint32_t order = base + thread;
         const int32_t slot = lru[order];
@@ -448,8 +438,8 @@ __simt_callee__ __aicore__ inline void ScanRangeResidents(__ubuf__ int32_t *scan
             hits[order >> 5U] = votes;
     }
     asc_syncthreads(); // no more index reads before reusing its region
-    auto *missBits = reinterpret_cast<__ubuf__ uint32_t *>(scan + Layout::kMissBits);
-    auto *missPrefix = scan + Layout::kMissPrefix;
+    auto* missBits = reinterpret_cast<__ubuf__ uint32_t*>(scan + Layout::kMissBits);
+    auto* missPrefix = scan + Layout::kMissPrefix;
     for (uint32_t base = 0; base < uniqueCount; base += kPlanThreads) {
         const uint32_t uid = base + thread;
         const uint32_t votes = asc_ballot(uid < uniqueCount && owners[uid] < 0);
@@ -468,7 +458,7 @@ __simt_callee__ __aicore__ inline void ScanRangeResidents(__ubuf__ int32_t *scan
 }
 
 template <uint32_t Rows>
-__simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void PrepareStagedRangeIndex(__ubuf__ int32_t *scan)
+__simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void PrepareStagedRangeIndex(__ubuf__ int32_t* scan)
 {
     using Layout = RangeLayout<Rows>;
     const uint32_t count = scan[kScanStorageWords + kUniqueCount];
@@ -477,17 +467,21 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void PrepareStagedRange
 }
 
 template <uint32_t Rows>
-__simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void ClassifyStagedResidents(
-    __ubuf__ int32_t *scan, const __gm__ int32_t *lru, int32_t stable)
+__simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void ClassifyStagedResidents(__ubuf__ int32_t* scan,
+                                                                                      const __gm__ int32_t* lru,
+                                                                                      int32_t stable)
 {
     using Layout = RangeLayout<Rows>;
     const uint32_t count = scan[kScanStorageWords + kUniqueCount];
-    ScanRangeResidents<Rows>(scan, scan + Layout::kStagedResidents, lru, stable, count, GetRangeIndexLayout<Rows>(scan + Layout::kUniqueOffset, count));
+    ScanRangeResidents<Rows>(scan, scan + Layout::kStagedResidents, lru, stable, count,
+                             GetRangeIndexLayout<Rows>(scan + Layout::kUniqueOffset, count));
 }
 
 template <uint32_t Rows>
-__simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void ClassifyResidentsFromGm(
-    __ubuf__ int32_t *scan, const __gm__ int32_t *resident, const __gm__ int32_t *lru, int32_t stable, bool reset)
+__simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void ClassifyResidentsFromGm(__ubuf__ int32_t* scan,
+                                                                                      const __gm__ int32_t* resident,
+                                                                                      const __gm__ int32_t* lru,
+                                                                                      int32_t stable, bool reset)
 {
     using Layout = RangeLayout<Rows>;
     const uint32_t count = scan[kScanStorageWords + kUniqueCount];
@@ -501,15 +495,15 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void ClassifyResidentsF
 }
 
 template <uint32_t Rows>
-__simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void CommitRange(__ubuf__ int32_t *scan, int64_t first,
+__simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void CommitRange(__ubuf__ int32_t* scan, int64_t first,
                                                                           bool upperRange, bool reset, int64_t reqId,
                                                                           PlanBuffers buffers)
 {
     using Layout = RangeLayout<Rows>;
     const uint32_t thread = threadIdx.x;
-    auto *control = scan + kScanStorageWords;
-    const auto *local = scan + Layout::kLocalSummary;
-    const auto *peer = scan + Layout::kPeerSummary;
+    auto* control = scan + kScanStorageWords;
+    const auto* local = scan + Layout::kLocalSummary;
+    const auto* peer = scan + Layout::kPeerSummary;
     const uint32_t uniqueCount = local[UniqueCount], allUnique = uniqueCount + peer[UniqueCount];
     const uint32_t misses = local[MissCount] + peer[MissCount];
     if (local[BadLru] || peer[BadLru] || allUnique > Layout::kSlots) {
@@ -518,17 +512,17 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void CommitRange(__ubuf
         return;
     }
     const uint32_t offset = upperRange ? peer[MissCount] : 0U;
-    auto *uniqueTokens = scan + Layout::kUniqueOffset;
-    auto *owners = scan + Layout::kMergeOffset;
-    auto *victimSlots = reinterpret_cast<__ubuf__ uint16_t *>(scan + Layout::kPartition);
-    auto *lruOutput = scan + Layout::kLruOutput;
+    auto* uniqueTokens = scan + Layout::kUniqueOffset;
+    auto* owners = scan + Layout::kMergeOffset;
+    auto* victimSlots = reinterpret_cast<__ubuf__ uint16_t*>(scan + Layout::kPartition);
+    auto* lruOutput = scan + Layout::kLruOutput;
     const int64_t cacheBase = first * Layout::kSlots;
     const int64_t queryBase = first * kTopK;
     uint32_t evicts = Layout::kSlots;
     if (!reset) {
-        const auto *localBits = reinterpret_cast<const __ubuf__ uint32_t *>(local + kHeaderWords);
-        const auto *peerBits = reinterpret_cast<const __ubuf__ uint32_t *>(peer + kHeaderWords);
-        auto *hitPrefix = scan + Layout::kHitPrefix;
+        const auto* localBits = reinterpret_cast<const __ubuf__ uint32_t*>(local + kHeaderWords);
+        const auto* peerBits = reinterpret_cast<const __ubuf__ uint32_t*>(peer + kHeaderWords);
+        auto* hitPrefix = scan + Layout::kHitPrefix;
 
         int32_t hits = 0;
         const int32_t prefix = ExclusiveCountScan(
@@ -551,15 +545,15 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void CommitRange(__ubuf
             }
         }
         asc_syncthreads();
-        const auto *lruEntries = reinterpret_cast<const __ubuf__ uint16_t *>(scan + Layout::kLru);
+        const auto* lruEntries = reinterpret_cast<const __ubuf__ uint16_t*>(scan + Layout::kLru);
         const uint32_t unused = evicts - misses;
-        const uint32_t orderLimit =
-            upperRange ? Layout::kSlots : (end == 0U ? 0U : static_cast<uint32_t>(control[kVictimScanEnd]));
+        const uint32_t orderLimit = upperRange ? Layout::kSlots
+                                               : (end == 0U ? 0U : static_cast<uint32_t>(control[kVictimScanEnd]));
         for (uint32_t order = thread; order < orderLimit; order += kPlanThreads) {
             const uint32_t word = order >> 5U, bit = 1U << (order & 31U);
             const uint32_t mask = localBits[word] | peerBits[word];
             const uint32_t before = hitPrefix[word] + __popc(mask & (bit - 1U));
-            const uint32_t entry = lruEntries[order], slot = entry & 0x3fffU;
+            const uint32_t entry = lruEntries[order], slot = entry & 0x3FFFU;
 
             if (mask & bit) {
                 if (upperRange)
@@ -579,8 +573,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void CommitRange(__ubuf
         }
         asc_syncthreads();
     }
-    const auto *missBits = reinterpret_cast<const __ubuf__ uint32_t *>(scan + Layout::kMissBits);
-    const auto *missPrefix = scan + Layout::kMissPrefix;
+    const auto* missBits = reinterpret_cast<const __ubuf__ uint32_t*>(scan + Layout::kMissBits);
+    const auto* missPrefix = scan + Layout::kMissPrefix;
     for (uint32_t uid = thread; uid < uniqueCount; uid += kPlanThreads) {
         if (!reset && owners[uid] >= 0)
             continue;
@@ -602,16 +596,16 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void CommitRange(__ubuf
             asc_stcg(buffers.slotToToken + cacheBase + slot, int32_t{-1});
     }
     asc_syncthreads();
-    const auto *map = reinterpret_cast<const __ubuf__ uint16_t *>(scan + kQueryMapOffset);
+    const auto* map = reinterpret_cast<const __ubuf__ uint16_t*>(scan + kQueryMapOffset);
     constexpr uint32_t lanes = kPlanThreads / (Rows == 3U ? 4U : Rows);
     const uint32_t row = thread / lanes, lane = thread % lanes;
     if (row < Rows) {
         const uint32_t lo = control[kValidBegin + row], hi = control[kValidEnd + row], cut = control[kRowSplit + row];
-        auto *rowCurrent = buffers.currentSlots + queryBase + row * kTopK;
-        auto *rowMap = map + row * kTopK;
+        auto* rowCurrent = buffers.currentSlots + queryBase + row * kTopK;
+        auto* rowMap = map + row * kTopK;
         for (uint32_t pos = (upperRange ? cut : lo) + lane; pos < (upperRange ? hi : cut); pos += lanes) {
             const uint32_t uid = rowMap[pos];
-            const int32_t slot = reset ? static_cast<int32_t>(offset + uid) : owners[uid] & 0xffff;
+            const int32_t slot = reset ? static_cast<int32_t>(offset + uid) : owners[uid] & 0xFFFF;
             asc_stcg(rowCurrent + pos, slot);
         }
         if (!upperRange) {
@@ -661,7 +655,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void CommitRange(__ubuf
     asc_syncthreads();
 }
 template <AscendC::HardEvent Event>
-__aicore__ inline void Fence(AscendC::TPipe &pipe)
+__aicore__ inline void Fence(AscendC::TPipe& pipe)
 {
     auto id = pipe.AllocEventID<Event>();
     AscendC::SetFlag<Event>(id);
@@ -669,7 +663,7 @@ __aicore__ inline void Fence(AscendC::TPipe &pipe)
     pipe.ReleaseEventID<Event>(id);
 }
 
-__aicore__ inline void WriteWords(AscendC::TPipe &pipe, __gm__ int32_t *dst, AscendC::LocalTensor<int32_t> src,
+__aicore__ inline void WriteWords(AscendC::TPipe& pipe, __gm__ int32_t* dst, AscendC::LocalTensor<int32_t> src,
                                   uint32_t count)
 {
     AscendC::GlobalTensor<int32_t> global;
@@ -679,7 +673,7 @@ __aicore__ inline void WriteWords(AscendC::TPipe &pipe, __gm__ int32_t *dst, Asc
     Fence<AscendC::HardEvent::MTE3_S>(pipe);
 }
 
-__aicore__ inline void ReadWords(AscendC::TPipe &pipe, AscendC::LocalTensor<int32_t> dst, __gm__ int32_t *src,
+__aicore__ inline void ReadWords(AscendC::TPipe& pipe, AscendC::LocalTensor<int32_t> dst, __gm__ int32_t* src,
                                  uint32_t count)
 {
     AscendC::GlobalTensor<int32_t> global;

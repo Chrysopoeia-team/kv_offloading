@@ -8,7 +8,8 @@
 #include <climits>
 #include <cstdint>
 
-namespace sparse_kv_plan_config {
+namespace sparse_kv_plan_config
+{
 
 constexpr uint32_t kPlanThreads = 512U;
 constexpr uint32_t kPlanTopK = 2048U;
@@ -42,15 +43,16 @@ struct SparseKvPlanTiling {
 };
 static_assert(sizeof(SparseKvPlanTiling) == 48, "Sparse KV Plan tiling layout");
 
-namespace sparse_kv_plan_config {
+namespace sparse_kv_plan_config
+{
 
 // Shape inference may see unknown dimensions. Execution always requires concrete sizes.
 inline bool IsSupportedShape(int64_t requests, int64_t rows, int64_t columns, int64_t capacity, int64_t maxToken,
                              int64_t blockSize)
 {
-    if ((requests != -1 && requests <= 0) || (rows != -1 && rows <= 0) ||
-        (columns != -1 && columns != kPlanTopK) || maxToken <= 0 || maxToken > kLongContextLimit ||
-        (capacity != 4096 && capacity != 8192 && capacity != 16384) || blockSize <= 0 || capacity % blockSize != 0) {
+    if ((requests != -1 && requests <= 0) || (rows != -1 && rows <= 0) || (columns != -1 && columns != kPlanTopK) ||
+        maxToken <= 0 || maxToken > kLongContextLimit || (capacity != 4096 && capacity != 8192 && capacity != 16384) ||
+        blockSize <= 0 || capacity % blockSize != 0) {
         return false;
     }
     // Page numbers and active_rows are int32. This bound also protects shape products.
@@ -67,7 +69,7 @@ inline bool IsSupportedShape(int64_t requests, int64_t rows, int64_t columns, in
 }
 
 inline bool MakeJointTiling(int64_t maxRequests, int64_t maxRows, int64_t capacity, int64_t maxToken, int32_t blockSize,
-                            uint32_t aivCount, SparseKvPlanTiling &tiling, uint64_t &workspaceInt32, uint32_t &blockDim)
+                            uint32_t aivCount, SparseKvPlanTiling& tiling, uint64_t& workspaceInt32, uint32_t& blockDim)
 {
     if (aivCount == 0 || maxRequests <= 0 || maxRows <= 0 ||
         !IsSupportedShape(maxRequests, maxRows, kPlanTopK, capacity, maxToken, blockSize)) {
@@ -101,16 +103,16 @@ inline bool MakeJointTiling(int64_t maxRequests, int64_t maxRows, int64_t capaci
     if (wide) {
         reusableWords = residentCapacity + residentCapacity / 2U;
     }
-    uint64_t scratchWords =
-        kScanStorageWords + kGroupControlWords + residentCapacity / 2U + residentCapacity + reusableWords;
+    uint64_t scratchWords = kScanStorageWords + kGroupControlWords + residentCapacity / 2U + residentCapacity +
+                            reusableWords;
     // The four ranges share the same UB layout as the wide Plan. It also covers
     // the full 8192-record, single-level merge when all tokens land on one AIV.
     if (!wide && blocksPerRequest == 4U) {
         scratchWords = kScanStorageWords + kGroupControlWords + 3U * 16384U;
     }
     constexpr uint64_t ubAlignment = 32U;
-    const uint32_t dynamicUb =
-        static_cast<uint32_t>((scratchWords * sizeof(int32_t) + ubAlignment - 1U) & ~(ubAlignment - 1U));
+    const uint32_t dynamicUb = static_cast<uint32_t>((scratchWords * sizeof(int32_t) + ubAlignment - 1U) &
+                                                     ~(ubAlignment - 1U));
     tiling = {maxRows, kPlanTopK, capacity, maxToken, maxRequests, blockSize, dynamicUb};
     // The public workspace tensor retains its shape and per-row error flags.
     workspaceInt32 = static_cast<uint64_t>(maxRows) * kWorkspaceWordsPerRow;

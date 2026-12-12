@@ -23,7 +23,8 @@
 #define KERNEL_TASK_TYPE_DEFAULT(type)
 #endif
 
-namespace sparse_plan {
+namespace sparse_plan
+{
 
 __simt_callee__ __aicore__ inline uint32_t BitmapWordsForTokens(int32_t maxToken)
 {
@@ -39,19 +40,21 @@ __simt_callee__ __aicore__ inline uint32_t ResidentBitmapWordStride(int32_t maxT
     return kDefaultBitmapWords;
 }
 
-__simt_callee__ __aicore__ inline __ubuf__ uint16_t *ResidentSlotLookup(__ubuf__ int32_t *workspace, int32_t maxToken, uint32_t capacity)
+__simt_callee__ __aicore__ inline __ubuf__ uint16_t* ResidentSlotLookup(__ubuf__ int32_t* workspace, int32_t maxToken,
+                                                                        uint32_t capacity)
 {
-    const uint32_t offset = maxToken > kResidentBitmapLimit ? kLongContextLimit / 64U + capacity : 2U * ResidentBitmapWordStride(maxToken);
-    return reinterpret_cast<__ubuf__ uint16_t *>(workspace + offset);
+    const uint32_t offset = maxToken > kResidentBitmapLimit ? kLongContextLimit / 64U + capacity
+                                                            : 2U * ResidentBitmapWordStride(maxToken);
+    return reinterpret_cast<__ubuf__ uint16_t*>(workspace + offset);
 }
 
 // Cold initialization.
 
 // A reset starts with empty cache slots and assigns each token its compact index.
-__simt_callee__ __aicore__ inline void InitializeColdGroup(const PlanBuffers &buffers, int64_t first, int64_t end,
-                                                           __ubuf__ uint16_t *queryToUid,
-                                                           __ubuf__ int32_t *uniqueTokens, __ubuf__ int32_t *lruStaging,
-                                                           __ubuf__ int32_t *groupControl, uint32_t thread)
+__simt_callee__ __aicore__ inline void InitializeColdGroup(const PlanBuffers& buffers, int64_t first, int64_t end,
+                                                           __ubuf__ uint16_t* queryToUid,
+                                                           __ubuf__ int32_t* uniqueTokens, __ubuf__ int32_t* lruStaging,
+                                                           __ubuf__ int32_t* groupControl, uint32_t thread)
 {
     constexpr uint32_t threadCount = kPlanThreads;
     const uint32_t uniqueCount = static_cast<uint32_t>(groupControl[kUniqueCount]),
@@ -96,9 +99,9 @@ __simt_callee__ __aicore__ inline void InitializeColdGroup(const PlanBuffers &bu
         if (thread == 0U) {
             buffers.residentRows[row] = static_cast<int32_t>(first);
             const int64_t left = static_cast<int64_t>(uniqueCount) - static_cast<int64_t>(rowInGroup) * buffers.topk;
-            buffers.missCount[row] = left <= 0           ? 0 :
-                                     left < buffers.topk ? static_cast<int32_t>(left) :
-                                                           static_cast<int32_t>(buffers.topk);
+            buffers.missCount[row] = left <= 0             ? 0
+                                     : left < buffers.topk ? static_cast<int32_t>(left)
+                                                           : static_cast<int32_t>(buffers.topk);
         }
         // Preserve the empirical thread-1 mode-publication workaround. No extra output.
         if (thread == 1U) {
@@ -118,16 +121,16 @@ __simt_callee__ __aicore__ inline void InitializeColdGroup(const PlanBuffers &bu
 // Find the visible token ranges and initialize the query-to-UID map.
 template <uint32_t PairedRows = 0U>
 __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void PrepareQueryGroupVf(
-    __ubuf__ int32_t *groupControl, __ubuf__ int32_t *groupData, const __gm__ int32_t *topkIndices,
-    const __gm__ int32_t *visibleSeqLens, const __gm__ int32_t *tokenToReq, int64_t first, int64_t end, uint32_t topk,
+    __ubuf__ int32_t* groupControl, __ubuf__ int32_t* groupData, const __gm__ int32_t* topkIndices,
+    const __gm__ int32_t* visibleSeqLens, const __gm__ int32_t* tokenToReq, int64_t first, int64_t end, uint32_t topk,
     uint32_t capacity, int32_t maxToken, int64_t maxRequests, bool upperRange)
 {
     const uint32_t thread = threadIdx.x;
     const uint32_t rows = end - first;
     const uint32_t queryCount = rows * topk;
     const int64_t queryBase = first * static_cast<int64_t>(topk);
-    auto *uniqueTokens = groupData + capacity / 2U;
-    auto *queryToUid = reinterpret_cast<__ubuf__ uint16_t *>(groupData);
+    auto* uniqueTokens = groupData + capacity / 2U;
+    auto* queryToUid = reinterpret_cast<__ubuf__ uint16_t*>(groupData);
     if (thread == 0U) {
         groupControl[kGroupStatus] = kGroupReady;
         groupControl[kUniqueCount] = 0;
@@ -135,8 +138,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void PrepareQueryGroupV
         groupControl[kNeedsQueryPacking] = 0;
         groupControl[kActiveSourceCount] = 0;
         // Split the merge workspace evenly between input and output records.
-        groupControl[kMergeOutputOffset] = (rows >= 3U ? sparse_kv_plan_config::kFourWayMergeWorkspaceWords :
-                                                         sparse_kv_plan_config::kTwoWayMergeWorkspaceWords) /
+        groupControl[kMergeOutputOffset] = (rows >= 3U ? sparse_kv_plan_config::kFourWayMergeWorkspaceWords
+                                                       : sparse_kv_plan_config::kTwoWayMergeWorkspaceWords) /
                                            2U;
         const int32_t requestIndex = tokenToReq[first];
         // Merge records store the token and original query position in separate words.
@@ -157,36 +160,10 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void PrepareQueryGroupV
         if (groupControl[kGroupStatus]) {
             for (uint32_t r = 0; r < rows; ++r) {
                 const int64_t rowQueryBase = (first + r) * static_cast<int64_t>(topk);
-                int32_t upper = visibleSeqLens[first + r];
-                if (upper < 0) {
-                    upper = 0;
-                }
-                if (upper > maxToken) {
-                    upper = maxToken;
-                }
-                if (topkIndices[rowQueryBase + topk - 1U] < 0) {
-                    // Find the first trailing padding entry.
-                    uint32_t lo = 0, hi = topk;
-                    while (lo < hi) {
-                        const uint32_t mid = lo + (hi - lo) / 2U;
-                        if (topkIndices[rowQueryBase + mid] >= 0) {
-                            lo = mid + 1;
-                        } else {
-                            hi = mid;
-                        }
-                    }
-                    groupControl[kValidEnd + r] =
-                        static_cast<int32_t>(LowerBoundToken(topkIndices + rowQueryBase, lo, upper));
-                } else if (topk > 0U && topkIndices[rowQueryBase] >= 0 &&
-                           topkIndices[rowQueryBase + topk - 1U] < upper) {
-                    groupControl[kValidBegin + r] = 0;
-                    groupControl[kValidEnd + r] = static_cast<int32_t>(topk);
-                } else {
-                    groupControl[kValidBegin + r] =
-                        static_cast<int32_t>(LowerBoundToken(topkIndices + rowQueryBase, topk, 0));
-                    groupControl[kValidEnd + r] =
-                        static_cast<int32_t>(LowerBoundToken(topkIndices + rowQueryBase, topk, upper));
-                }
+                uint32_t begin, stop;
+                VisibleTokenRange(topkIndices + rowQueryBase, topk, visibleSeqLens[first + r], maxToken, begin, stop);
+                groupControl[kValidBegin + r] = begin;
+                groupControl[kValidEnd + r] = stop;
                 if (groupControl[kValidBegin + r] < groupControl[kValidEnd + r]) {
                     groupControl[kNeedsQueryPacking] = 1;
                 }
@@ -207,8 +184,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void PrepareQueryGroupV
         for (uint32_t queryIndex = thread; queryIndex < queryCount; queryIndex += kPlanThreads) {
             if (rows == 1U) {
                 const uint32_t validBegin = static_cast<uint32_t>(groupControl[kValidBegin]);
-                const bool valid =
-                    queryIndex >= validBegin && queryIndex < static_cast<uint32_t>(groupControl[kValidEnd]);
+                const bool valid = queryIndex >= validBegin &&
+                                   queryIndex < static_cast<uint32_t>(groupControl[kValidEnd]);
                 const int32_t token = topkIndices[queryBase + queryIndex];
                 // Check only the valid interval so repeated padding stays legal.
                 if (valid && queryIndex > validBegin && token <= topkIndices[queryBase + queryIndex - 1U]) {
@@ -236,9 +213,9 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void PrepareQueryGroupV
 }
 
 // Pack each visible token with its original query position for hardware merge.
-__simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void PackMergeInputsVf(__ubuf__ int32_t *groupControl,
-                                                                                __ubuf__ int32_t *packet,
-                                                                                const __gm__ int32_t *topkIndices,
+__simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void PackMergeInputsVf(__ubuf__ int32_t* groupControl,
+                                                                                __ubuf__ int32_t* packet,
+                                                                                const __gm__ int32_t* topkIndices,
                                                                                 int64_t first, int64_t end,
                                                                                 uint32_t topk)
 {
@@ -253,8 +230,9 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void PackMergeInputsVf(
             }
         }
         // Each active source has an aligned packet large enough for all its valid tokens.
-        const uint32_t recordsPerSource =
-            (static_cast<uint32_t>(groupControl[kMergeOutputOffset]) / (2U * activeSourceCount)) & ~3U;
+        const uint32_t recordsPerSource = (static_cast<uint32_t>(groupControl[kMergeOutputOffset]) /
+                                           (2U * activeSourceCount)) &
+                                          ~3U;
         groupControl[kRecordsPerSource] = recordsPerSource;
         groupControl[kActiveSourceCount] = activeSourceCount;
         uint32_t total = 0;
@@ -268,7 +246,7 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void PackMergeInputsVf(
     asc_syncthreads();
     const uint32_t recordsPerSource = groupControl[kRecordsPerSource],
                    activeSourceCount = groupControl[kActiveSourceCount];
-    auto *score = reinterpret_cast<__ubuf__ float *>(packet);
+    auto* score = reinterpret_cast<__ubuf__ float*>(packet);
     for (uint32_t i = thread; i < activeSourceCount * recordsPerSource; i += kPlanThreads) {
         uint32_t k = i / recordsPerSource, j = i % recordsPerSource;
         if (j < static_cast<uint32_t>(groupControl[kSourceLength + k])) {
@@ -282,8 +260,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void PackMergeInputsVf(
 
 // SIMD deduplication and query mapping.
 
-__simd_vf__ inline void DeduplicateMergePacket(__ubuf__ int32_t *records, __ubuf__ int32_t *data,
-                                               __ubuf__ int32_t *groupControl, uint32_t recordCount,
+__simd_vf__ inline void DeduplicateMergePacket(__ubuf__ int32_t* records, __ubuf__ int32_t* data,
+                                               __ubuf__ int32_t* groupControl, uint32_t recordCount,
                                                uint32_t queryCount, uint32_t capacity, uint32_t mapWords)
 {
     using namespace AscendC;
@@ -312,7 +290,7 @@ __simd_vf__ inline void DeduplicateMergePacket(__ubuf__ int32_t *records, __ubuf
         Reg::ShiftLefts(scoreIndices, scoreIndices, int16_t{1}, full);
         Reg::Adds(queryIndices, scoreIndices, uint32_t{1}, full);
         Reg::Duplicate(score, 0.0f);
-        Reg::Gather<float, float, uint32_t>(score, reinterpret_cast<__ubuf__ float *>(records), scoreIndices, valid);
+        Reg::Gather<float, float, uint32_t>(score, reinterpret_cast<__ubuf__ float*>(records), scoreIndices, valid);
         Reg::Gather<float, uint32_t>(shiftScore, score, previousIndex);
         Reg::Select(previous, lastScore, shiftScore, first);
         Reg::Compare<float, CMPMODE::NE>(newToken, score, previous, valid);
@@ -334,7 +312,7 @@ __simd_vf__ inline void DeduplicateMergePacket(__ubuf__ int32_t *records, __ubuf
         Reg::Select(index, index, safeIndex, writeHead); // even masked indices are unique
         Reg::Scatter<int32_t, uint32_t>(data, token, index, writeHead);
         Reg::Duplicate(queryIndex, uint32_t{0});
-        Reg::Gather<uint32_t, uint32_t, uint32_t>(queryIndex, reinterpret_cast<__ubuf__ uint32_t *>(records),
+        Reg::Gather<uint32_t, uint32_t, uint32_t>(queryIndex, reinterpret_cast<__ubuf__ uint32_t*>(records),
                                                   queryIndices, valid);
         Reg::Adds(safeIndex, lane, queryCount, full);
         Reg::Select(queryIndex, queryIndex, safeIndex, valid);
@@ -343,9 +321,9 @@ __simd_vf__ inline void DeduplicateMergePacket(__ubuf__ int32_t *records, __ubuf
         Reg::Adds(safeIndex, lane, queryCount + 64U, full);
         Reg::ShiftLefts(index, safeIndex, int16_t{16}, full);
         Reg::Or(index, index, queryIndex, full);
-        Reg::Scatter<uint16_t, uint16_t>(reinterpret_cast<__ubuf__ uint16_t *>(data),
-                                         reinterpret_cast<Reg::RegTensor<uint16_t> &>(uid),
-                                         reinterpret_cast<Reg::RegTensor<uint16_t> &>(index), valid);
+        Reg::Scatter<uint16_t, uint16_t>(reinterpret_cast<__ubuf__ uint16_t*>(data),
+                                         reinterpret_cast<Reg::RegTensor<uint16_t>&>(uid),
+                                         reinterpret_cast<Reg::RegTensor<uint16_t>&>(index), valid);
         Reg::Duplicate(lastIndex, uint32_t{63});
         Reg::Gather<uint32_t, uint32_t>(uniqueCount, prefix, lastIndex);
         Reg::Duplicate(lastIndex, count - 1U);
@@ -353,22 +331,23 @@ __simd_vf__ inline void DeduplicateMergePacket(__ubuf__ int32_t *records, __ubuf
     }
     // Publish the deduplicated token count and capacity check in the control region.
     Reg::Compares<uint32_t, CMPMODE::EQ>(chosen, lane, uint32_t{kUniqueCount}, full);
-    Reg::Scatter<uint32_t, uint32_t>(reinterpret_cast<__ubuf__ uint32_t *>(groupControl), uniqueCount, lane, chosen);
+    Reg::Scatter<uint32_t, uint32_t>(reinterpret_cast<__ubuf__ uint32_t*>(groupControl), uniqueCount, lane, chosen);
     Reg::Compares<uint32_t, CMPMODE::GE>(fits, uniqueCount, capacity + 1U, full);
     Reg::Select(status, zero, one, fits);
     Reg::Compares<uint32_t, CMPMODE::EQ>(chosen, lane, uint32_t{kGroupStatus}, full);
-    Reg::Scatter<uint32_t, uint32_t>(reinterpret_cast<__ubuf__ uint32_t *>(groupControl), status, lane, chosen);
+    Reg::Scatter<uint32_t, uint32_t>(reinterpret_cast<__ubuf__ uint32_t*>(groupControl), status, lane, chosen);
 }
 
 // Both indexes occupy the completed merge packet. Each publishes the same
 // packed result per physical slot before the assignment table reuses the index.
-__simt_callee__ __aicore__ inline void LookupResidentsByBitmap(
-    const __gm__ int32_t *residentTokens, const __ubuf__ int32_t *uniqueTokens, __ubuf__ int32_t *workspace,
-    __ubuf__ uint16_t *slotLookup, uint32_t capacity, uint32_t uniqueCount, int32_t maxToken, int32_t stableEnd)
+__simt_callee__ __aicore__ inline void
+LookupResidentsByBitmap(const __gm__ int32_t* residentTokens, const __ubuf__ int32_t* uniqueTokens,
+                        __ubuf__ int32_t* workspace, __ubuf__ uint16_t* slotLookup, uint32_t capacity,
+                        uint32_t uniqueCount, int32_t maxToken, int32_t stableEnd)
 {
     const uint32_t thread = threadIdx.x;
-    auto *masks = reinterpret_cast<__ubuf__ uint32_t *>(workspace);
-    auto *firstUid = reinterpret_cast<__ubuf__ uint32_t *>(workspace + ResidentBitmapWordStride(maxToken));
+    auto* masks = reinterpret_cast<__ubuf__ uint32_t*>(workspace);
+    auto* firstUid = reinterpret_cast<__ubuf__ uint32_t*>(workspace + ResidentBitmapWordStride(maxToken));
     const uint32_t words = BitmapWordsForTokens(maxToken);
     for (uint32_t word = thread; word < words; word += kPlanThreads) {
         masks[word] = 0U;
@@ -406,15 +385,16 @@ __simt_callee__ __aicore__ inline void LookupResidentsByBitmap(
     asc_syncthreads(); // All index reads complete before the shared workspace is reused.
 }
 
-__simt_callee__ __aicore__ inline void LookupResidentsByCompactBitmap(
-    const __gm__ int32_t *residentTokens, const __ubuf__ int32_t *uniqueTokens, __ubuf__ int32_t *workspace,
-    __ubuf__ uint16_t *slotLookup, uint32_t capacity, uint32_t uniqueCount, int32_t maxToken, int32_t stableEnd)
+__simt_callee__ __aicore__ inline void
+LookupResidentsByCompactBitmap(const __gm__ int32_t* residentTokens, const __ubuf__ int32_t* uniqueTokens,
+                               __ubuf__ int32_t* workspace, __ubuf__ uint16_t* slotLookup, uint32_t capacity,
+                               uint32_t uniqueCount, int32_t maxToken, int32_t stableEnd)
 {
     static_assert(kLongContextLimit / 64U + 8192U + 8192U / 2U <= sparse_kv_plan_config::kFourWayMergeWorkspaceWords);
     static_assert(kLongContextLimit / 64U + 4096U + 4096U / 2U <= sparse_kv_plan_config::kTwoWayMergeWorkspaceWords);
     const uint32_t buckets = (static_cast<uint32_t>(maxToken) + 63U) / 64U;
-    auto *heads = reinterpret_cast<__ubuf__ uint32_t *>(workspace);
-    auto *masks = heads + buckets;
+    auto* heads = reinterpret_cast<__ubuf__ uint32_t*>(workspace);
+    auto* masks = heads + buckets;
     for (uint32_t i = threadIdx.x; i < buckets; i += kPlanThreads) {
         heads[i] = 0U;
     }
@@ -427,18 +407,23 @@ __simt_callee__ __aicore__ inline void LookupResidentsByCompactBitmap(
         uint32_t lo = 0, hi = 0, loHead = 0, hiHead = 0;
         for (uint32_t i = uid; i < uniqueCount; ++i) {
             const uint32_t token = uniqueTokens[i];
-            if ((token >> 6U) != bucket) break;
+            if ((token >> 6U) != bucket)
+                break;
             const uint32_t bit = 1U << (token & 31U);
             if (token & 32U) {
-                if (!hi) hiHead = i + 1U;
+                if (!hi)
+                    hiHead = i + 1U;
                 hi |= bit;
             } else {
-                if (!lo) loHead = i + 1U;
+                if (!lo)
+                    loHead = i + 1U;
                 lo |= bit;
             }
         }
-        if (lo) masks[loHead - 1U] = lo;
-        if (hi) masks[hiHead - 1U] = hi;
+        if (lo)
+            masks[loHead - 1U] = lo;
+        if (hi)
+            masks[hiHead - 1U] = hi;
         heads[bucket] = loHead | (hiHead << 16U);
     }
     asc_syncthreads();
@@ -450,7 +435,8 @@ __simt_callee__ __aicore__ inline void LookupResidentsByCompactBitmap(
             const uint32_t head = (pair >> ((key & 32U) ? 16U : 0U)) & 65535U;
             if (head) {
                 const uint32_t mask = masks[head - 1U], bit = 1U << (key & 31U);
-                if (mask & bit) encoded = kResidentHitFlag | (head - 1U + __popc(mask & (bit - 1U)));
+                if (mask & bit)
+                    encoded = kResidentHitFlag | (head - 1U + __popc(mask & (bit - 1U)));
             }
         }
         slotLookup[slot] = static_cast<uint16_t>(encoded);
@@ -459,17 +445,17 @@ __simt_callee__ __aicore__ inline void LookupResidentsByCompactBitmap(
 }
 
 // Classify resident slots and select the last matching slot in LRU order.
-__simt_callee__ __aicore__ inline void ClassifyResidentSlots(const PlanBuffers &buffers, int64_t first, int64_t end,
-                                                             const __ubuf__ int32_t *uniqueTokens,
-                                                             __ubuf__ int32_t *slotAssignments,
-                                                             __ubuf__ int32_t *groupControl)
+__simt_callee__ __aicore__ inline void ClassifyResidentSlots(const PlanBuffers& buffers, int64_t first, int64_t end,
+                                                             const __ubuf__ int32_t* uniqueTokens,
+                                                             __ubuf__ int32_t* slotAssignments,
+                                                             __ubuf__ int32_t* groupControl)
 {
     const uint32_t thread = threadIdx.x;
     const uint32_t capacity = buffers.capacity;
     const uint32_t uniqueCount = groupControl[kUniqueCount];
     const int64_t slotBase = first * capacity;
     // This region is reused for reclaim scratch after miss assignment.
-    auto *lruFlags = reinterpret_cast<__ubuf__ uint16_t *>(slotAssignments + kLruFlagsWordOffset);
+    auto* lruFlags = reinterpret_cast<__ubuf__ uint16_t*>(slotAssignments + kLruFlagsWordOffset);
     int32_t stableEnd = buffers.stablePrefixLens[first];
     for (int64_t rowInGroup = first + 1; rowInGroup < end; ++rowInGroup) {
         if (buffers.stablePrefixLens[rowInGroup] < stableEnd) {
@@ -482,14 +468,14 @@ __simt_callee__ __aicore__ inline void ClassifyResidentSlots(const PlanBuffers &
     if (stableEnd > buffers.maxToken) {
         stableEnd = buffers.maxToken;
     }
-    auto *slotLookup = ResidentSlotLookup(slotAssignments, buffers.maxToken, capacity);
-    const auto *residentTokens = buffers.slotToToken + slotBase;
+    auto* slotLookup = ResidentSlotLookup(slotAssignments, buffers.maxToken, capacity);
+    const auto* residentTokens = buffers.slotToToken + slotBase;
     if (buffers.maxToken <= kResidentBitmapLimit) {
         LookupResidentsByBitmap(residentTokens, uniqueTokens, slotAssignments, slotLookup, capacity, uniqueCount,
                                 buffers.maxToken, stableEnd);
     } else {
         LookupResidentsByCompactBitmap(residentTokens, uniqueTokens, slotAssignments, slotLookup, capacity, uniqueCount,
-                                   buffers.maxToken, stableEnd);
+                                       buffers.maxToken, stableEnd);
     }
     for (uint32_t i = thread; i < uniqueCount; i += kPlanThreads) {
         slotAssignments[i] = -1;
@@ -515,8 +501,8 @@ __simt_callee__ __aicore__ inline void ClassifyResidentSlots(const PlanBuffers &
         }
         if (order < capacity) {
             lruFlags[order] = valid ? static_cast<uint16_t>(slot | (hit ? kResidentHitFlag : 0U) |
-                                                            (invalid ? kResidentInvalidFlag : 0U)) :
-                                      uint16_t{65535};
+                                                            (invalid ? kResidentInvalidFlag : 0U))
+                                    : uint16_t{65535};
         }
     }
     asc_syncthreads();
@@ -524,18 +510,18 @@ __simt_callee__ __aicore__ inline void ClassifyResidentSlots(const PlanBuffers &
 
 __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void PrepareResidentPlanVf(PlanBuffers buffers, int64_t first,
                                                                                     int64_t end,
-                                                                                    __ubuf__ int32_t *groupControl,
-                                                                                    __ubuf__ int32_t *groupData)
+                                                                                    __ubuf__ int32_t* groupControl,
+                                                                                    __ubuf__ int32_t* groupData)
 {
-    auto *uniqueTokens = groupData + buffers.capacity / 2U;
-    auto *assignmentsOrLru = uniqueTokens + buffers.capacity;
+    auto* uniqueTokens = groupData + buffers.capacity / 2U;
+    auto* assignmentsOrLru = uniqueTokens + buffers.capacity;
     const int32_t requestIndex = buffers.tokenToReq[first];
     const int64_t requestId = buffers.reqIds[requestIndex];
     const bool reset = buffers.rowModes[first] != (end - first == 1 ? kSingleRow : kSharedLeader) ||
                        buffers.lastReqIds[first] != requestId;
     if (reset) {
         asc_syncthreads();
-        auto *queryToUid = reinterpret_cast<__ubuf__ uint16_t *>(groupData);
+        auto* queryToUid = reinterpret_cast<__ubuf__ uint16_t*>(groupData);
         InitializeColdGroup(buffers, first, end, queryToUid, uniqueTokens, assignmentsOrLru, groupControl, threadIdx.x);
         return;
     }
@@ -544,8 +530,8 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void PrepareResidentPla
 
 __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void CommitHotPlanVf(PlanBuffers buffers, int64_t first,
                                                                               int64_t end,
-                                                                              __ubuf__ int32_t *groupControl,
-                                                                              __ubuf__ int32_t *groupData)
+                                                                              __ubuf__ int32_t* groupControl,
+                                                                              __ubuf__ int32_t* groupData)
 {
     const uint32_t thread = threadIdx.x;
     const uint32_t capacity = buffers.capacity;
@@ -558,9 +544,9 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void CommitHotPlanVf(Pl
     const int64_t queryBase = first * topk, slotBase = first * capacity;
     const int32_t requestIndex = buffers.tokenToReq[first];
     const int64_t requestId = buffers.reqIds[requestIndex];
-    auto *uniqueTokens = groupData + capacity / 2U;
-    auto *slotAssignments = uniqueTokens + capacity;
-    const auto *partition = reinterpret_cast<__ubuf__ uint16_t *>(slotAssignments + capacity);
+    auto* uniqueTokens = groupData + capacity / 2U;
+    auto* slotAssignments = uniqueTokens + capacity;
+    const auto* partition = reinterpret_cast<__ubuf__ uint16_t*>(slotAssignments + capacity);
     // The complete assignment is available before any cache metadata is written.
     for (uint32_t uid = thread; uid < uniqueCount; uid += kPlanThreads) {
         const bool missing = (static_cast<uint32_t>(slotAssignments[uid]) & kMissOwnerFlag) != 0;
@@ -574,22 +560,22 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void CommitHotPlanVf(Pl
     }
     // Read two query UIDs with one packed UB load.
     for (uint32_t pair = thread; pair < queryCount / 2; pair += kPlanThreads) {
-        const uint32_t packed = reinterpret_cast<__ubuf__ uint32_t *>(groupData)[pair];
+        const uint32_t packed = reinterpret_cast<__ubuf__ uint32_t*>(groupData)[pair];
         const uint32_t lo = packed & kInvalidUid, hi = packed >> 16;
         buffers.currentSlots[queryBase + 2 * pair] = lo == kInvalidUid ? -1 : slotAssignments[lo] & kSlotOwnerMask;
         buffers.currentSlots[queryBase + 2 * pair + 1] = hi == kInvalidUid ? -1 : slotAssignments[hi] & kSlotOwnerMask;
     }
     // All readers of owner/unique have finished before output staging overwrites them.
     asc_syncthreads();
-    auto *lruStaging = slotAssignments;
+    auto* lruStaging = slotAssignments;
     for (uint32_t i = thread; i < queryCount - misses; i += kPlanThreads) {
         uniqueTokens[i] = -1;
     }
     const uint32_t unused = evicts - misses;
     for (uint32_t order = thread; order < capacity; order += kPlanThreads) {
-        const uint32_t index = order < unused ? misses + order :
-                               order < evicts ? order - unused :
-                                                capacity - 1 - (order - evicts);
+        const uint32_t index = order < unused   ? misses + order
+                               : order < evicts ? order - unused
+                                                : capacity - 1 - (order - evicts);
         const uint32_t entry = partition[index], slot = entry & kPackedSlotIndexMask;
 
         if (index >= misses && (entry & kPartitionInvalidFlag)) {
@@ -624,45 +610,40 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void CommitHotPlanVf(Pl
 // SIMD compaction and MTE3 writeback.
 
 // Packed halfword stores preserve the LRU order on each side of the partition.
-__simd_callee__ inline void WriteGroupWord(__ubuf__ int32_t *groupControl, AscendC::Reg::RegTensor<uint32_t> &value,
-                                           AscendC::Reg::RegTensor<uint32_t> &lane, uint32_t at,
-                                           AscendC::Reg::MaskReg &full)
+__simd_callee__ inline void WriteGroupWord(__ubuf__ int32_t* groupControl, AscendC::Reg::RegTensor<uint32_t>& value,
+                                           AscendC::Reg::RegTensor<uint32_t>& lane, uint32_t at,
+                                           AscendC::Reg::MaskReg& full)
 {
     AscendC::Reg::MaskReg chosen;
     AscendC::Reg::Compares<uint32_t, AscendC::CMPMODE::EQ>(chosen, lane, at, full);
-    AscendC::Reg::Scatter<uint32_t, uint32_t>(reinterpret_cast<__ubuf__ uint32_t *>(groupControl), value, lane, chosen);
+    AscendC::Reg::Scatter<uint32_t, uint32_t>(reinterpret_cast<__ubuf__ uint32_t*>(groupControl), value, lane, chosen);
 }
-__simd_vf__ inline void AssignMissSlots(__ubuf__ int32_t *data, __ubuf__ int32_t *groupControl, uint32_t capacity,
+__simd_vf__ inline void AssignMissSlots(__ubuf__ int32_t* data, __ubuf__ int32_t* groupControl, uint32_t capacity,
                                         uint32_t uniqueCount)
 {
     using namespace AscendC;
     const uint32_t ownerOffset = capacity / 2U + capacity, partitionOffset = ownerOffset + capacity;
     const uint32_t flagsOffset = ownerOffset + kLruFlagsWordOffset;
-    Reg::RegTensor<uint32_t> lane, zero, one, idx, oddBit, packed, high, slotFlags, mask, slot, invalid;
-    Reg::RegTensor<uint32_t> hitFlags, evictFlags, hitPrefix, ep, hitCount, evictableCount, hitRank, evictionRank, last,
-        entry, safe, tmp, missCount, rank, inc, owner, index16, status;
+    Reg::RegTensor<uint32_t> lane, zero, one, idx, packed, high, slotFlags, mask, slot, invalid;
+    Reg::RegTensor<uint32_t> hitFlags, hitPrefix, hitCount, evictableCount, hitRank, evictionRank, last, entry, safe,
+        tmp, missCount, rank, inc, owner, index16, status;
     Reg::RegTensor<int32_t> signedOwner;
-    Reg::MaskReg full = Reg::CreateMask<uint32_t, Reg::MaskPattern::ALL>(), odd, valid, hit, evict, selected, fits;
+    Reg::MaskReg full = Reg::CreateMask<uint32_t, Reg::MaskPattern::ALL>(), odd, valid, hit, selected, fits;
     Reg::Unsqueeze<uint32_t>(lane, full);
     Reg::Duplicate(zero, uint32_t{0});
     Reg::Duplicate(one, uint32_t{1});
     Reg::Duplicate(hitCount, uint32_t{0});
     Reg::Duplicate(evictableCount, uint32_t{0});
     Reg::Duplicate(last, uint32_t{63});
-    Reg::Duplicate(mask, uint32_t{1});
-    Reg::And(oddBit, lane, mask, full);
-    Reg::Compares<uint32_t, CMPMODE::NE>(odd, oddBit, uint32_t{0}, full);
     for (uint32_t base = 0; base < capacity; base += 64U) {
         Reg::LoadAlign<uint32_t, Reg::LoadDist::DIST_UNPACK_B16>(
-            slotFlags, reinterpret_cast<__ubuf__ uint32_t *>(data + flagsOffset) + (base / 2U));
+            slotFlags, reinterpret_cast<__ubuf__ uint32_t*>(data + flagsOffset) + (base / 2U));
         Reg::Compares<uint32_t, CMPMODE::NE>(valid, slotFlags, uint32_t{kInvalidUid}, full);
         Reg::Duplicate(mask, uint32_t{kResidentHitFlag});
         Reg::And(tmp, slotFlags, mask, full);
         Reg::Compares<uint32_t, CMPMODE::NE>(hit, tmp, uint32_t{0}, valid);
         Reg::Select(hitFlags, one, zero, hit);
-        Reg::Select(evictFlags, one, zero, valid);
-        Reg::Sub(evictFlags, evictFlags, hitFlags, full);
-        Reg::Compares<uint32_t, CMPMODE::NE>(evict, evictFlags, uint32_t{0}, full);
+        // The eviction rank is the lane position minus all preceding hits.
         Reg::Unsqueeze<uint32_t>(hitPrefix, hit);
         Reg::Add(hitRank, hitPrefix, hitCount, full);
 
@@ -683,9 +664,9 @@ __simd_vf__ inline void AssignMissSlots(__ubuf__ int32_t *data, __ubuf__ int32_t
         Reg::Adds(safe, lane, uint32_t{64}, full);
         Reg::ShiftLefts(index16, safe, int16_t{16}, full);
         Reg::Or(index16, index16, idx, full);
-        Reg::Scatter<uint16_t, uint16_t>(reinterpret_cast<__ubuf__ uint16_t *>(data + ownerOffset),
-                                         reinterpret_cast<Reg::RegTensor<uint16_t> &>(entry),
-                                         reinterpret_cast<Reg::RegTensor<uint16_t> &>(index16), valid);
+        Reg::Scatter<uint16_t, uint16_t>(reinterpret_cast<__ubuf__ uint16_t*>(data + ownerOffset),
+                                         reinterpret_cast<Reg::RegTensor<uint16_t>&>(entry),
+                                         reinterpret_cast<Reg::RegTensor<uint16_t>&>(index16), valid);
         Reg::Add(hitRank, hitRank, hitFlags, full);
         Reg::Gather<uint32_t, uint32_t>(hitCount, hitRank, last);
         Reg::Duplicate(tmp, base + 64U);
@@ -708,7 +689,7 @@ __simd_vf__ inline void AssignMissSlots(__ubuf__ int32_t *data, __ubuf__ int32_t
         Reg::Duplicate(tmp, partitionOffset);
         Reg::Select(idx, idx, tmp, fits);
         Reg::Duplicate(packed, uint32_t{0});
-        Reg::Gather<uint32_t, uint32_t, uint32_t>(packed, reinterpret_cast<__ubuf__ uint32_t *>(data), idx, fits);
+        Reg::Gather<uint32_t, uint32_t, uint32_t>(packed, reinterpret_cast<__ubuf__ uint32_t*>(data), idx, fits);
         Reg::Duplicate(mask, uint32_t{1});
         Reg::And(tmp, rank, mask, full);
         Reg::Compares<uint32_t, CMPMODE::NE>(odd, tmp, uint32_t{0}, full);
@@ -721,7 +702,7 @@ __simd_vf__ inline void AssignMissSlots(__ubuf__ int32_t *data, __ubuf__ int32_t
         Reg::Duplicate(mask, uint32_t{kMissOwnerFlag});
         Reg::Or(owner, owner, mask, full);
         Reg::StoreAlign<uint32_t, Reg::StoreDist::DIST_NORM_B32>(
-            reinterpret_cast<__ubuf__ uint32_t *>(data) + ownerOffset + base, owner, fits);
+            reinterpret_cast<__ubuf__ uint32_t*>(data) + ownerOffset + base, owner, fits);
         Reg::Add(tmp, rank, inc, full);
         Reg::Gather<uint32_t, uint32_t>(missCount, tmp, last);
     }
@@ -741,9 +722,10 @@ __simd_vf__ inline void AssignMissSlots(__ubuf__ int32_t *data, __ubuf__ int32_t
 // SPDX-License-Identifier: Apache-2.0
 
 // MTE3 consumer of the LRU and descriptor tails staged in UB by SIMT.
-__aicore__ inline void CopyStagedOutputs(AscendC::TPipe &pipe, AscendC::LocalTensor<int32_t> local,
-                                         __ubuf__ int32_t *groupControl, int64_t first, uint32_t topk,
-                                         uint32_t capacity, GM_ADDR lruSlots, GM_ADDR missTokens, GM_ADDR missSlots, bool copyLru = true, uint32_t descriptorSource = 0U)
+__aicore__ inline void CopyStagedOutputs(AscendC::TPipe& pipe, AscendC::LocalTensor<int32_t> local,
+                                         __ubuf__ int32_t* groupControl, int64_t first, uint32_t topk,
+                                         uint32_t capacity, GM_ADDR lruSlots, GM_ADDR missTokens, GM_ADDR missSlots,
+                                         bool copyLru = true, uint32_t descriptorSource = 0U)
 {
     const uint32_t descriptorTailCount = static_cast<uint32_t>(groupControl[kDescriptorTailCount]),
                    misses = static_cast<uint32_t>(groupControl[kDescriptorCount]);
@@ -751,8 +733,8 @@ __aicore__ inline void CopyStagedOutputs(AscendC::TPipe &pipe, AscendC::LocalTen
     const uint32_t ownerOffset = uniqueOffset + capacity;
     AscendC::GlobalTensor<int32_t> lru, missTokenOutput, missSlotOutput;
     const int64_t tail = first * static_cast<int64_t>(topk) + misses;
-    missTokenOutput.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(missTokens) + tail, descriptorTailCount);
-    missSlotOutput.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(missSlots) + tail, descriptorTailCount);
+    missTokenOutput.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(missTokens) + tail, descriptorTailCount);
+    missSlotOutput.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(missSlots) + tail, descriptorTailCount);
     // Explicit SIMT/V -> MTE3 visibility; V_S only publishes the control values.
     auto ready = pipe.AllocEventID<AscendC::HardEvent::V_MTE3>();
     AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ready);
@@ -760,7 +742,7 @@ __aicore__ inline void CopyStagedOutputs(AscendC::TPipe &pipe, AscendC::LocalTen
     pipe.ReleaseEventID<AscendC::HardEvent::V_MTE3>(ready);
     AscendC::DataCopyExtParams lruCopy(1, capacity * 4U, 0, 0, 0);
     if (copyLru) {
-        lru.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(lruSlots) + first * capacity, capacity);
+        lru.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(lruSlots) + first * capacity, capacity);
         AscendC::DataCopyPad(lru, local[ownerOffset], lruCopy);
     }
     if (descriptorTailCount) {
@@ -779,14 +761,14 @@ __aicore__ inline void CopyStagedOutputs(AscendC::TPipe &pipe, AscendC::LocalTen
 
 // Reclaim redundant resident slots.
 
-__simt_callee__ __aicore__ inline uint32_t ScanSelectedLanes(__ubuf__ int32_t *scan, bool selected, uint32_t thread,
-                                                             uint32_t &scanBank, uint32_t &selectedCount)
+__simt_callee__ __aicore__ inline uint32_t ScanSelectedLanes(__ubuf__ int32_t* scan, bool selected, uint32_t thread,
+                                                             uint32_t& scanBank, uint32_t& selectedCount)
 {
     const uint32_t lane = thread % kWarpSize;
     const uint32_t warp = thread / kWarpSize;
     const uint32_t ballot = asc_ballot(selected ? 1 : 0);
     const uint32_t laneRank = __popc(ballot & ((uint32_t{1} << lane) - 1U));
-    auto *warpCounts = scan + scanBank * kScanBankWords;
+    auto* warpCounts = scan + scanBank * kScanBankWords;
     scanBank ^= 1U;
     if (lane == kWarpSize - 1U) {
         warpCounts[warp] = __popc(ballot);
@@ -806,8 +788,8 @@ __simt_callee__ __aicore__ inline uint32_t ScanSelectedLanes(__ubuf__ int32_t *s
     return static_cast<uint32_t>(asc_shfl(inclusive - warpCount, warp, kWarpSize)) + laneRank;
 }
 
-__simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void ReclaimRedundantSlots(__ubuf__ int32_t *scan,
-                                                                                    __ubuf__ int32_t *groupControl,
+__simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void ReclaimRedundantSlots(__ubuf__ int32_t* scan,
+                                                                                    __ubuf__ int32_t* groupControl,
                                                                                     uint32_t capacity, int32_t maxToken)
 {
     const uint32_t thread = threadIdx.x;
@@ -816,13 +798,13 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void ReclaimRedundantSl
     const uint32_t missingCount = groupControl[kMissingTokens];
     const uint32_t shortage = missingCount - evictableCount;
     const uint32_t uniqueCount = groupControl[kUniqueCount];
-    auto *uidToSlot = groupControl + kGroupControlWords + capacity / 2U + capacity;
-    auto *partition = reinterpret_cast<__ubuf__ uint16_t *>(uidToSlot + capacity);
+    auto* uidToSlot = groupControl + kGroupControlWords + capacity / 2U + capacity;
+    auto* partition = reinterpret_cast<__ubuf__ uint16_t*>(uidToSlot + capacity);
     // Classification flags are no longer needed. Keep the hit partition intact
     // until all lanes have read it, using these two disjoint scratch buffers.
-    auto *keptHits = reinterpret_cast<__ubuf__ uint16_t *>(uidToSlot + kLruFlagsWordOffset);
-    auto *reclaimedSlots = reinterpret_cast<__ubuf__ uint16_t *>(uidToSlot + kReclaimedSlotsWordOffset);
-    const auto *slotToUid = ResidentSlotLookup(uidToSlot, maxToken, capacity);
+    auto* keptHits = reinterpret_cast<__ubuf__ uint16_t*>(uidToSlot + kLruFlagsWordOffset);
+    auto* reclaimedSlots = reinterpret_cast<__ubuf__ uint16_t*>(uidToSlot + kReclaimedSlotsWordOffset);
+    const auto* slotToUid = ResidentSlotLookup(uidToSlot, maxToken, capacity);
 
     uint32_t scanBank = 0;
     uint32_t redundantCount = 0;
@@ -890,18 +872,19 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void ReclaimRedundantSl
 
 } // namespace sparse_plan
 #include "sparse_kv_plan_wide_fallback.h"
-namespace sparse_plan {
+namespace sparse_plan
+{
 
 // Request scheduling and hardware merge.
 
-__aicore__ inline void WaitForVector(AscendC::TPipe &pipe)
+__aicore__ inline void WaitForVector(AscendC::TPipe& pipe)
 {
     auto id = pipe.AllocEventID<AscendC::HardEvent::V_S>();
     AscendC::SetFlag<AscendC::HardEvent::V_S>(id);
     AscendC::WaitFlag<AscendC::HardEvent::V_S>(id);
     pipe.ReleaseEventID<AscendC::HardEvent::V_S>(id);
 }
-__aicore__ inline void PublishScalarToVector(AscendC::TPipe &pipe)
+__aicore__ inline void PublishScalarToVector(AscendC::TPipe& pipe)
 {
     auto id = pipe.AllocEventID<AscendC::HardEvent::S_V>();
     AscendC::SetFlag<AscendC::HardEvent::S_V>(id);
@@ -909,9 +892,9 @@ __aicore__ inline void PublishScalarToVector(AscendC::TPipe &pipe)
     pipe.ReleaseEventID<AscendC::HardEvent::S_V>(id);
 }
 
-__aicore__ inline __ubuf__ int32_t *MergePackedQueries(AscendC::TPipe &pipe, AscendC::LocalTensor<float> mergeStorage,
-                                                       __ubuf__ int32_t *records, uint32_t packetOffset,
-                                                       const __ubuf__ int32_t *groupControl)
+__aicore__ inline __ubuf__ int32_t* MergePackedQueries(AscendC::TPipe& pipe, AscendC::LocalTensor<float> mergeStorage,
+                                                       __ubuf__ int32_t* records, uint32_t packetOffset,
+                                                       const __ubuf__ int32_t* groupControl)
 {
     const uint32_t activeSourceCount = static_cast<uint32_t>(groupControl[kActiveSourceCount]);
     const uint32_t recordsPerSource = static_cast<uint32_t>(groupControl[kRecordsPerSource]);
@@ -938,7 +921,7 @@ __aicore__ inline __ubuf__ int32_t *MergePackedQueries(AscendC::TPipe &pipe, Asc
 }
 
 template <uint32_t Rows>
-__aicore__ inline bool CanStageRangeResidents(const __ubuf__ int32_t *tokens, uint32_t uniqueCount)
+__aicore__ inline bool CanStageRangeResidents(const __ubuf__ int32_t* tokens, uint32_t uniqueCount)
 {
     using namespace dual_aiv;
     using Layout = RangeLayout<Rows>;
@@ -948,13 +931,14 @@ __aicore__ inline bool CanStageRangeResidents(const __ubuf__ int32_t *tokens, ui
     const uint32_t buckets = (tokens[uniqueCount - 1] >> 6U) - (tokens[0] >> 6U) + 1U;
     const uint32_t indexWords = buckets + uniqueCount;
     // A range too wide for the packed index uses binary search and needs no index storage.
-    return indexWords > Layout::kWorkEnd - Layout::kLookupOffset || indexWords <= Layout::kStagedResidents - Layout::kLookupOffset;
+    return indexWords > Layout::kWorkEnd - Layout::kLookupOffset ||
+           indexWords <= Layout::kStagedResidents - Layout::kLookupOffset;
 }
 
 template <uint32_t Rows>
-__aicore__ inline void SummarizeRangeResidents(AscendC::TPipe &pipe, AscendC::LocalTensor<int32_t> local,
-                                               __ubuf__ int32_t *scan, __gm__ int32_t *residents,
-                                               const __gm__ int32_t *lru, int32_t stable, bool reset)
+__aicore__ inline void SummarizeRangeResidents(AscendC::TPipe& pipe, AscendC::LocalTensor<int32_t> local,
+                                               __ubuf__ int32_t* scan, __gm__ int32_t* residents,
+                                               const __gm__ int32_t* lru, int32_t stable, bool reset)
 {
     using namespace dual_aiv;
     using Layout = RangeLayout<Rows>;
@@ -977,16 +961,16 @@ __aicore__ inline void SummarizeRangeResidents(AscendC::TPipe &pipe, AscendC::Lo
 }
 
 template <uint32_t Rows>
-__aicore__ inline void MergeTokenRange(AscendC::TPipe &pipe, AscendC::LocalTensor<float> mergeStorage,
-                                       __ubuf__ int32_t *scan)
+__aicore__ inline void MergeTokenRange(AscendC::TPipe& pipe, AscendC::LocalTensor<float> mergeStorage,
+                                       __ubuf__ int32_t* scan)
 {
     using namespace dual_aiv;
     using Layout = RangeLayout<Rows>;
-    auto *control = scan + kScanStorageWords;
+    auto* control = scan + kScanStorageWords;
     const uint32_t active = control[kActiveSourceCount];
     if (active == 0U)
         return;
-    auto *records = scan + Layout::kMergeOffset;
+    auto* records = scan + Layout::kMergeOffset;
     if (active > 1U) {
         uint32_t offsets[4] = {}, consumed[4] = {};
         uint16_t lengths[4] = {};
@@ -1005,22 +989,23 @@ __aicore__ inline void MergeTokenRange(AscendC::TPipe &pipe, AscendC::LocalTenso
         records += out;
     }
     asc_vf_call<DeduplicateMergePacket>(records, scan + kQueryMapOffset, control,
-                                        static_cast<uint32_t>(control[kMergeRecordCount]), Rows * kTopK, Layout::kSlots, Layout::kSlots / 2U);
+                                        static_cast<uint32_t>(control[kMergeRecordCount]), Rows * kTopK, Layout::kSlots,
+                                        Layout::kSlots / 2U);
     WaitForVector(pipe);
 }
 
 template <uint32_t Rows>
-__aicore__ inline int32_t RunPairedRequest(AscendC::TPipe &pipe, AscendC::LocalTensor<int32_t> local,
-                                           AscendC::LocalTensor<float> mergeStorage, const PlanBuffers &buffers,
-                                           int64_t first, bool upperRange, bool sameNeighbor, __gm__ int32_t *exchange)
+__aicore__ inline int32_t RunPairedRequest(AscendC::TPipe& pipe, AscendC::LocalTensor<int32_t> local,
+                                           AscendC::LocalTensor<float> mergeStorage, const PlanBuffers& buffers,
+                                           int64_t first, bool upperRange, bool sameNeighbor, __gm__ int32_t* exchange)
 {
     using namespace dual_aiv;
     using Layout = RangeLayout<Rows>;
-    auto *scan = reinterpret_cast<__ubuf__ int32_t *>(local.GetPhyAddr());
-    auto *control = scan + kScanStorageWords;
+    auto* scan = reinterpret_cast<__ubuf__ int32_t*>(local.GetPhyAddr());
+    auto* control = scan + kScanStorageWords;
     asc_vf_call<PrepareQueryGroupVf<Rows>>(dim3(kPlanThreads), control, scan + kQueryMapOffset, buffers.topkIndices,
-                                     buffers.visibleSeqLens, buffers.tokenToReq, first, first + Rows, kTopK, Layout::kSlots,
-                                     buffers.maxToken, buffers.maxRequests, upperRange);
+                                           buffers.visibleSeqLens, buffers.tokenToReq, first, first + Rows, kTopK,
+                                           Layout::kSlots, buffers.maxToken, buffers.maxRequests, upperRange);
     WaitForVector(pipe);
     if (sameNeighbor || control[kGroupStatus] != kGroupReady) {
         // Other requests in this wave still exchange their cache summaries.
@@ -1028,13 +1013,14 @@ __aicore__ inline int32_t RunPairedRequest(AscendC::TPipe &pipe, AscendC::LocalT
         return kGroupRejected;
     }
     const int64_t requestId = buffers.reqIds[buffers.tokenToReq[first]];
-    const bool reset = buffers.rowModes[first] != (Rows == 1U ? kSingleRow : kSharedLeader) || buffers.lastReqIds[first] != requestId;
+    const bool reset = buffers.rowModes[first] != (Rows == 1U ? kSingleRow : kSharedLeader) ||
+                       buffers.lastReqIds[first] != requestId;
     if constexpr (Rows == 1U) {
         if (reset) {
             // Pair members must observe the previous identity before either writes the new state.
             AscendC::SyncAll<true>();
-            asc_vf_call<CommitColdSingleRow>(dim3(kPlanThreads), buffers, first, requestId,
-                                             control[kValidBegin], control[kValidEnd], upperRange);
+            asc_vf_call<CommitColdSingleRow>(dim3(kPlanThreads), buffers, first, requestId, control[kValidBegin],
+                                             control[kValidEnd], upperRange);
             WaitForVector(pipe);
             control[kDescriptorTailCount] = 0;
             return kGroupCommitted;
@@ -1044,8 +1030,8 @@ __aicore__ inline int32_t RunPairedRequest(AscendC::TPipe &pipe, AscendC::LocalT
     } else {
         MergeTokenRange<Rows>(pipe, mergeStorage, scan);
     }
-    auto *residents = buffers.slotToToken + first * Layout::kSlots;
-    auto *lru = buffers.lruSlots + first * Layout::kSlots;
+    auto* residents = buffers.slotToToken + first * Layout::kSlots;
+    auto* lru = buffers.lruSlots + first * Layout::kSlots;
     int32_t stable = buffers.maxToken;
     for (uint32_t row = 0; row < Rows; ++row) {
         const int32_t prefix = buffers.stablePrefixLens[first + row];
@@ -1065,7 +1051,8 @@ __aicore__ inline int32_t RunPairedRequest(AscendC::TPipe &pipe, AscendC::LocalT
     if (status == kGroupCommitted && (reset || upperRange)) {
         // On reset each AIV produces half the LRU. On reuse the upper AIV owns the full update.
         const uint32_t offset = reset && upperRange ? Layout::kSlots / 2U : 0U;
-        WriteWords(pipe, lru + offset, local[Layout::kLruOutput + offset], reset ? Layout::kSlots / 2U : Layout::kSlots);
+        WriteWords(pipe, lru + offset, local[Layout::kLruOutput + offset],
+                   reset ? Layout::kSlots / 2U : Layout::kSlots);
     }
     return status;
 }
@@ -1074,21 +1061,27 @@ __aicore__ inline int32_t RunPairedRequest(AscendC::TPipe &pipe, AscendC::LocalT
 
 #include "sparse_kv_plan_wide_team.h"
 
-namespace sparse_plan {
-__aicore__ inline int32_t RunNarrowPairedRequest(AscendC::TPipe &pipe, AscendC::LocalTensor<int32_t> local,
-    AscendC::LocalTensor<float> mergeStorage, const PlanBuffers &buffers, int64_t first, uint32_t rows,
-    bool upperRange, bool sameNeighbor, __gm__ int32_t *exchange)
+namespace sparse_plan
+{
+__aicore__ inline int32_t RunNarrowPairedRequest(AscendC::TPipe& pipe, AscendC::LocalTensor<int32_t> local,
+                                                 AscendC::LocalTensor<float> mergeStorage, const PlanBuffers& buffers,
+                                                 int64_t first, uint32_t rows, bool upperRange, bool sameNeighbor,
+                                                 __gm__ int32_t* exchange)
 {
     switch (rows) {
-        case 1U: return RunPairedRequest<1U>(pipe, local, mergeStorage, buffers, first, upperRange, sameNeighbor, exchange);
-        case 2U: return RunPairedRequest<2U>(pipe, local, mergeStorage, buffers, first, upperRange, sameNeighbor, exchange);
-        case 3U: return RunPairedRequest<3U>(pipe, local, mergeStorage, buffers, first, upperRange, sameNeighbor, exchange);
-        case 4U: return RunPairedRequest<4U>(pipe, local, mergeStorage, buffers, first, upperRange, sameNeighbor, exchange);
+    case 1U:
+        return RunPairedRequest<1U>(pipe, local, mergeStorage, buffers, first, upperRange, sameNeighbor, exchange);
+    case 2U:
+        return RunPairedRequest<2U>(pipe, local, mergeStorage, buffers, first, upperRange, sameNeighbor, exchange);
+    case 3U:
+        return RunPairedRequest<3U>(pipe, local, mergeStorage, buffers, first, upperRange, sameNeighbor, exchange);
+    case 4U:
+        return RunPairedRequest<4U>(pipe, local, mergeStorage, buffers, first, upperRange, sameNeighbor, exchange);
     }
     return kGroupRejected;
 }
 
-__aicore__ inline void InitializeGroupStatus(__gm__ int32_t *errors, int64_t first, int64_t rows,
+__aicore__ inline void InitializeGroupStatus(__gm__ int32_t* errors, int64_t first, int64_t rows,
                                              int32_t leaderStatus = INT32_MAX)
 {
     AscendC::WriteGmBypassDCache<int32_t>(errors + first, leaderStatus);
@@ -1098,15 +1091,14 @@ __aicore__ inline void InitializeGroupStatus(__gm__ int32_t *errors, int64_t fir
 }
 
 template <bool cooperative>
-__aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_ADDR stablePrefixLens,
-                                      GM_ADDR visibleSeqLens, GM_ADDR tokenToReq, GM_ADDR activeRows,
-                                      GM_ADDR lastReqIds, GM_ADDR slotToToken, GM_ADDR lruSlots, GM_ADDR currentSlots,
-                                      GM_ADDR missCount, GM_ADDR missTokens, GM_ADDR missSlots,
-                                      GM_ADDR compactWorkspace, GM_ADDR rowModes, GM_ADDR residentRows,
-                                      GM_ADDR residentBlockTable, GM_ADDR tiling)
+__aicore__ inline void
+RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_ADDR stablePrefixLens, GM_ADDR visibleSeqLens,
+               GM_ADDR tokenToReq, GM_ADDR activeRows, GM_ADDR lastReqIds, GM_ADDR slotToToken, GM_ADDR lruSlots,
+               GM_ADDR currentSlots, GM_ADDR missCount, GM_ADDR missTokens, GM_ADDR missSlots, GM_ADDR compactWorkspace,
+               GM_ADDR rowModes, GM_ADDR residentRows, GM_ADDR residentBlockTable, GM_ADDR tiling)
 {
     SparseKvPlanTiling planTiling;
-    const auto *gm = reinterpret_cast<const __gm__ SparseKvPlanTiling *>(tiling);
+    const auto* gm = reinterpret_cast<const __gm__ SparseKvPlanTiling*>(tiling);
     planTiling.maxRows = gm->maxRows;
     planTiling.topk = gm->topk;
     planTiling.capacity = gm->capacity;
@@ -1114,22 +1106,22 @@ __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_AD
     planTiling.maxRequests = gm->maxRequests;
     planTiling.blockSize = gm->blockSize;
     planTiling.localMemoryBytes = gm->localMemoryBytes;
-    const int32_t requestedRows = *reinterpret_cast<__gm__ int32_t *>(activeRows);
-    const int64_t rows = requestedRows <= 0                 ? 0 :
-                         requestedRows < planTiling.maxRows ? requestedRows :
-                                                              planTiling.maxRows;
+    const int32_t requestedRows = *reinterpret_cast<__gm__ int32_t*>(activeRows);
+    const int64_t rows = requestedRows <= 0                   ? 0
+                         : requestedRows < planTiling.maxRows ? requestedRows
+                                                              : planTiling.maxRows;
     int64_t blockIndex = AscendC::GetBlockIdx(), blockCount = AscendC::GetBlockNum();
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> storage;
     pipe.InitBuffer(storage, planTiling.localMemoryBytes);
     auto local = storage.Get<int32_t>();
-    auto *scan = reinterpret_cast<__ubuf__ int32_t *>(local.GetPhyAddr());
-    auto *groupControl = scan + kScanStorageWords;
+    auto* scan = reinterpret_cast<__ubuf__ int32_t*>(local.GetPhyAddr());
+    auto* groupControl = scan + kScanStorageWords;
     // The Host accepts only one to eight allocated rows per request. A partial
     // active request group is an input error. An inactive trailing group is OK.
     const int64_t rowsPerRequest = planTiling.maxRows / planTiling.maxRequests;
-    auto *requestIndices = reinterpret_cast<const __gm__ int32_t *>(tokenToReq);
-    auto *errors = reinterpret_cast<__gm__ int32_t *>(compactWorkspace);
+    auto* requestIndices = reinterpret_cast<const __gm__ int32_t*>(tokenToReq);
+    auto* errors = reinterpret_cast<__gm__ int32_t*>(compactWorkspace);
     if (requestedRows < 0 || requestedRows > planTiling.maxRows || (rows % rowsPerRequest) != 0) {
         for (int64_t group = blockIndex; group < planTiling.maxRequests; group += blockCount) {
             InitializeGroupStatus(errors, group * rowsPerRequest, rowsPerRequest, group == 0 ? -1 : INT32_MAX);
@@ -1140,27 +1132,27 @@ __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_AD
     const uint32_t capacity = static_cast<uint32_t>(planTiling.capacity);
     const uint32_t queryCount = static_cast<uint32_t>(rowsPerRequest) * topk;
     const uint32_t mapWords = capacity / 2U;
-    const PlanBuffers buffers{reinterpret_cast<__gm__ int64_t *>(reqIds),
-                              reinterpret_cast<__gm__ int64_t *>(lastReqIds),
-                              reinterpret_cast<__gm__ int32_t *>(topkIndices),
-                              reinterpret_cast<__gm__ int32_t *>(stablePrefixLens),
-                              reinterpret_cast<__gm__ int32_t *>(visibleSeqLens),
-                              reinterpret_cast<__gm__ int32_t *>(tokenToReq),
-                              reinterpret_cast<__gm__ int32_t *>(slotToToken),
-                              reinterpret_cast<__gm__ int32_t *>(lruSlots),
-                              reinterpret_cast<__gm__ int32_t *>(currentSlots),
-                              reinterpret_cast<__gm__ int32_t *>(missCount),
-                              reinterpret_cast<__gm__ int32_t *>(missTokens),
-                              reinterpret_cast<__gm__ int32_t *>(missSlots),
-                              reinterpret_cast<__gm__ int32_t *>(rowModes),
-                              reinterpret_cast<__gm__ int32_t *>(residentRows),
-                              reinterpret_cast<__gm__ int32_t *>(residentBlockTable),
+    const PlanBuffers buffers{reinterpret_cast<__gm__ int64_t*>(reqIds),
+                              reinterpret_cast<__gm__ int64_t*>(lastReqIds),
+                              reinterpret_cast<__gm__ int32_t*>(topkIndices),
+                              reinterpret_cast<__gm__ int32_t*>(stablePrefixLens),
+                              reinterpret_cast<__gm__ int32_t*>(visibleSeqLens),
+                              reinterpret_cast<__gm__ int32_t*>(tokenToReq),
+                              reinterpret_cast<__gm__ int32_t*>(slotToToken),
+                              reinterpret_cast<__gm__ int32_t*>(lruSlots),
+                              reinterpret_cast<__gm__ int32_t*>(currentSlots),
+                              reinterpret_cast<__gm__ int32_t*>(missCount),
+                              reinterpret_cast<__gm__ int32_t*>(missTokens),
+                              reinterpret_cast<__gm__ int32_t*>(missSlots),
+                              reinterpret_cast<__gm__ int32_t*>(rowModes),
+                              reinterpret_cast<__gm__ int32_t*>(residentRows),
+                              reinterpret_cast<__gm__ int32_t*>(residentBlockTable),
                               topk,
                               capacity,
                               static_cast<int32_t>(planTiling.maxToken),
                               planTiling.blockSize,
                               planTiling.maxRequests};
-    auto *groupData = groupControl + kGroupControlWords;
+    auto* groupData = groupControl + kGroupControlWords;
     const uint32_t packetOffset = kScanStorageWords + kGroupControlWords + mapWords + capacity;
     auto mergeStorage = storage.Get<float>();
     if constexpr (cooperative) {
@@ -1181,14 +1173,14 @@ __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_AD
         const bool sameNeighbor = (first > 0 && requestIndices[first - 1] == request) ||
                                   (first + rowsPerRequest < rows && requestIndices[first + rowsPerRequest] == request);
         const bool useRangePlan = rowsPerRequest > 4 || shards == wide_pair::kMaxShards;
-        const uint32_t exchangeWords =
-            useRangePlan ? shards * (wide_pair::kHeader + capacity / kWarpSize) : 2U * dual_aiv::kSummaryWords;
-        auto *exchange = errors + ((planTiling.maxRows + 7) & ~int64_t{7}) + group * exchangeWords;
-        const int32_t result =
-            useRangePlan ?
-                wide_pair::Run(pipe, local, buffers, first, rowsPerRequest, shard, shards, sameNeighbor, exchange) :
-                RunNarrowPairedRequest(pipe, local, mergeStorage, buffers, first, rowsPerRequest, upperRange,
-                                       sameNeighbor, exchange);
+        const uint32_t exchangeWords = useRangePlan ? shards * (wide_pair::kHeader + capacity / kWarpSize)
+                                                    : 2U * dual_aiv::kSummaryWords;
+        auto* exchange = errors + ((planTiling.maxRows + 7) & ~int64_t{7}) + group * exchangeWords;
+        const int32_t result = useRangePlan
+                                   ? wide_pair::Run(pipe, local, buffers, first, rowsPerRequest, shard, shards,
+                                                    sameNeighbor, exchange)
+                                   : RunNarrowPairedRequest(pipe, local, mergeStorage, buffers, first, rowsPerRequest,
+                                                            upperRange, sameNeighbor, exchange);
         if (!useRangePlan && result == kGroupCommitted && !upperRange && groupControl[kDescriptorTailCount] != 0) {
             CopyStagedOutputs(pipe, local, groupControl, first, topk, capacity, lruSlots, missTokens, missSlots, false);
         }
@@ -1201,7 +1193,8 @@ __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_AD
             return;
         }
     }
-    for (int64_t first = blockIndex * rowsPerRequest; first < planTiling.maxRows; first += blockCount * rowsPerRequest) {
+    for (int64_t first = blockIndex * rowsPerRequest; first < planTiling.maxRows;
+         first += blockCount * rowsPerRequest) {
         if constexpr (!cooperative) {
             InitializeGroupStatus(errors, first, rowsPerRequest);
         }
@@ -1216,8 +1209,8 @@ __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_AD
             continue;
         }
         asc_vf_call<PrepareQueryGroupVf<>>(dim3(kPlanThreads), groupControl, groupData, buffers.topkIndices,
-                                         buffers.visibleSeqLens, buffers.tokenToReq, first, end, topk, capacity,
-                                         buffers.maxToken, buffers.maxRequests, false);
+                                           buffers.visibleSeqLens, buffers.tokenToReq, first, end, topk, capacity,
+                                           buffers.maxToken, buffers.maxRequests, false);
         WaitForVector(pipe);
         if (rowsPerRequest > 4) {
             if (groupControl[kGroupStatus] == kGroupReady) {
@@ -1240,7 +1233,7 @@ __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_AD
             asc_vf_call<PackMergeInputsVf>(dim3(kPlanThreads), groupControl, scan + packetOffset, buffers.topkIndices,
                                            first, end, topk);
             WaitForVector(pipe);
-            auto *records = MergePackedQueries(pipe, mergeStorage, scan + packetOffset, packetOffset, groupControl);
+            auto* records = MergePackedQueries(pipe, mergeStorage, scan + packetOffset, packetOffset, groupControl);
             asc_vf_call<DeduplicateMergePacket>(records, groupData, groupControl,
                                                 static_cast<uint32_t>(groupControl[kMergeRecordCount]), queryCount,
                                                 capacity, mapWords);
@@ -1275,13 +1268,11 @@ __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_AD
 
 } // namespace sparse_plan
 
-extern "C" __global__ __aicore__ void sparse_kv_plan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_ADDR stablePrefixLens,
-                                                     GM_ADDR visibleSeqLens, GM_ADDR tokenToReq, GM_ADDR activeRows,
-                                                     GM_ADDR lastReqIds, GM_ADDR slotToToken, GM_ADDR lruSlots,
-                                                     GM_ADDR currentSlots, GM_ADDR missCount, GM_ADDR missTokens,
-                                                     GM_ADDR missSlots, GM_ADDR compactWorkspace, GM_ADDR rowModes,
-                                                     GM_ADDR residentRows, GM_ADDR residentBlockTable,
-                                                     GM_ADDR workspace, GM_ADDR tiling)
+extern "C" __global__ __aicore__ void
+sparse_kv_plan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_ADDR stablePrefixLens, GM_ADDR visibleSeqLens,
+               GM_ADDR tokenToReq, GM_ADDR activeRows, GM_ADDR lastReqIds, GM_ADDR slotToToken, GM_ADDR lruSlots,
+               GM_ADDR currentSlots, GM_ADDR missCount, GM_ADDR missTokens, GM_ADDR missSlots, GM_ADDR compactWorkspace,
+               GM_ADDR rowModes, GM_ADDR residentRows, GM_ADDR residentBlockTable, GM_ADDR workspace, GM_ADDR tiling)
 {
     (void)workspace;
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
@@ -1289,14 +1280,14 @@ extern "C" __global__ __aicore__ void sparse_kv_plan(GM_ADDR reqIds, GM_ADDR top
     REGISTER_TILING_DEFAULT(SparseKvPlanTiling);
     AscendC::InitSocState();
     if (TILING_KEY_IS(1)) {
-        sparse_plan::RunOrderedPlan<true>(reqIds, topkIndices, stablePrefixLens, visibleSeqLens, tokenToReq,
-                                         activeRows, lastReqIds, slotToToken, lruSlots, currentSlots, missCount,
-                                         missTokens, missSlots, compactWorkspace, rowModes, residentRows,
-                                         residentBlockTable, tiling);
+        sparse_plan::RunOrderedPlan<true>(reqIds, topkIndices, stablePrefixLens, visibleSeqLens, tokenToReq, activeRows,
+                                          lastReqIds, slotToToken, lruSlots, currentSlots, missCount, missTokens,
+                                          missSlots, compactWorkspace, rowModes, residentRows, residentBlockTable,
+                                          tiling);
     } else if (TILING_KEY_IS(0)) {
         sparse_plan::RunOrderedPlan<false>(reqIds, topkIndices, stablePrefixLens, visibleSeqLens, tokenToReq,
-                                          activeRows, lastReqIds, slotToToken, lruSlots, currentSlots, missCount,
-                                          missTokens, missSlots, compactWorkspace, rowModes, residentRows,
-                                          residentBlockTable, tiling);
+                                           activeRows, lastReqIds, slotToToken, lruSlots, currentSlots, missCount,
+                                           missTokens, missSlots, compactWorkspace, rowModes, residentRows,
+                                           residentBlockTable, tiling);
     }
 }

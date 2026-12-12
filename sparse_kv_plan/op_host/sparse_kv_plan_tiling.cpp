@@ -6,37 +6,38 @@
 
 #include <array>
 
-namespace {
+namespace
+{
 
-bool MatchesShape(const gert::StorageShape *shape, const gert::Shape &expected)
+bool MatchesShape(const gert::StorageShape* shape, const gert::Shape& expected)
 {
     return shape && shape->GetOriginShape() == expected && shape->GetStorageShape() == expected;
 }
 
-ge::graphStatus PlanTiling(gert::TilingContext *context)
+ge::graphStatus PlanTiling(gert::TilingContext* context)
 {
-    const auto *requests = context->GetInputShape(0);
-    const auto *topk = context->GetInputShape(1);
-    const auto *attrs = context->GetAttrs();
-    const auto *capacity = attrs ? attrs->GetAttrPointer<int64_t>(0) : nullptr;
-    const auto *maxToken = attrs ? attrs->GetAttrPointer<int64_t>(1) : nullptr;
-    const auto *blockSize = attrs ? attrs->GetAttrPointer<int64_t>(2) : nullptr;
-    auto *workspace = context->GetWorkspaceSizes(1);
-    auto *raw = context->GetRawTilingData();
+    const auto* requests = context->GetInputShape(0);
+    const auto* topk = context->GetInputShape(1);
+    const auto* attrs = context->GetAttrs();
+    const auto* capacity = attrs ? attrs->GetAttrPointer<int64_t>(0) : nullptr;
+    const auto* maxToken = attrs ? attrs->GetAttrPointer<int64_t>(1) : nullptr;
+    const auto* blockSize = attrs ? attrs->GetAttrPointer<int64_t>(2) : nullptr;
+    auto* workspace = context->GetWorkspaceSizes(1);
+    auto* raw = context->GetRawTilingData();
     if (!requests || !topk || !capacity || !maxToken || !blockSize || *blockSize <= 0 || *blockSize > INT32_MAX ||
         !context->GetPlatformInfo() || !workspace || !raw || !raw->GetData() ||
         raw->GetCapacity() < sizeof(SparseKvPlanTiling)) {
         return ge::GRAPH_FAILED;
     }
 
-    const auto &requestShape = requests->GetStorageShape();
-    const auto &topkShape = topk->GetStorageShape();
+    const auto& requestShape = requests->GetStorageShape();
+    const auto& topkShape = topk->GetStorageShape();
     if (requestShape.GetDimNum() != 1 || topkShape.GetDimNum() != 2 ||
         topkShape.GetDim(1) != sparse_kv_plan_config::kPlanTopK) {
         return ge::GRAPH_FAILED;
     }
 
-    auto *tiling = context->GetTilingData<SparseKvPlanTiling>();
+    auto* tiling = context->GetTilingData<SparseKvPlanTiling>();
     const platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
     uint32_t blockDim = 0;
     uint64_t workspaceWords = 0;
@@ -86,7 +87,7 @@ ge::graphStatus PlanTiling(gert::TilingContext *context)
 
 struct PlanCompileInfo {};
 
-ge::graphStatus ParsePlanTiling(gert::TilingParseContext *)
+ge::graphStatus ParsePlanTiling(gert::TilingParseContext*)
 {
     return ge::GRAPH_SUCCESS;
 }
