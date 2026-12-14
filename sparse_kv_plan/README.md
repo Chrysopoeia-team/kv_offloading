@@ -1,5 +1,7 @@
 # SparseKvPlan
 
+[设计说明](docs/design.md) · [验证记录与复现方法](docs/validation.md) · [性能对照](benchmarks/results.md)
+
 在 Ascend 950 上，按请求合并有序 TopK，复用已驻留的 KV，给缺失项分配槽位并更新 LRU。一次调用返回每个 TopK 位置的槽号、分页映射和待搬运清单。调用方负责完成搬运，再启动注意力计算。
 
 ## 输入约定
