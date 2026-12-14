@@ -1,0 +1,76 @@
+BasedOnStyle: LLVM
+Language: Cpp
+Standard: Latest
+
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+ContinuationIndentWidth: 4
+AccessModifierOffset: -4
+IndentCaseLabels: false
+NamespaceIndentation: None
+IndentPPDirectives: None
+IndentGotoLabels: false
+
+ColumnLimit: 120
+BreakStringLiterals: false
+BreakConstructorInitializers: BeforeColon
+BreakTemplateDeclarations: Yes
+
+BreakBeforeBraces: Linux
+
+PointerAlignment: Left
+
+AlignTrailingComments:
+  Kind: Always
+AlignConsecutiveAssignments: None
+AlignConsecutiveDeclarations: None
+AlignConsecutiveMacros: None
+AlignOperands: Align
+AlignAfterOpenBracket: true
+AlignEscapedNewlines: Left
+
+NumericLiteralCase:
+  HexDigit: Upper
+  Prefix: Lower
+
+SpaceBeforeParens: ControlStatements
+SpacesInParentheses: false
+SpacesInSquareBrackets: false
+SpaceInEmptyParentheses: false
+SpaceInEmptyBlock: false
+SpaceBeforeAssignmentOperators: true
+SpacesInAngles: Never
+SpaceAroundPointerQualifiers: Default
+
+AllowShortFunctionsOnASingleLine: Empty
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortBlocksOnASingleLine: Never
+AllowShortLambdasOnASingleLine: All
+AllowShortCaseLabelsOnASingleLine: false
+AllowShortEnumsOnASingleLine: false
+
+# Preserve dependency order in the Ascend C kernel translation unit.
+SortIncludes: Never
+SortUsingDeclarations: Never
+IncludeBlocks: Merge
+IncludeIsMainRegex: '([-_](test|unittest))?$'
+IncludeCategories:
+  - Regex: '^<[^/]+>$'
+    Priority: 1
+  - Regex: '^<.*/.*>$'
+    Priority: 2
+  - Regex: '^".*"$'
+    Priority: 3
+
+FixNamespaceComments: true
+MaxEmptyLinesToKeep: 1
+KeepEmptyLinesAtTheStartOfBlocks: false
+ReflowComments: true
+EmptyLineBeforeAccessModifier: LogicalBlock
+CompactNamespaces: false
+LineEnding: LF
+
+PenaltyBreakAssignment: 100
+PenaltyBreakBeforeFirstCallParameter: 1

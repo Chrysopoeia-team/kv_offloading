@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.so
+*.o
+*.whl
+*.run
+/build/
+/build_out/
+/results/
+*_ascend_pt/

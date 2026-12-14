@@ -1,0 +1,39 @@
+SparseKvPlan | CPU | commit e0e9e4d03a91d15a585c99b6a1036fcae46b48e9
+GCC 15.2.0 / gcov 15.2.0 | C++17 | -O0 --coverage | Runs: 1
+Source: sparse_kv_plan/tests/check_adaptive_tiling.cpp
+UBSan run: exit 0 | coverage run: exit 0 | gcov -b: exit 0
+
+gcov -b check.gcno (two production headers; repository-relative paths)
+
+File 'sparse_kv_plan/op_kernel/sparse_kv_plan_tiling.h'
+Lines executed:100.00% of 42
+Branches executed:100.00% of 78
+Taken at least once:98.72% of 78
+Calls executed:100.00% of 1
+Creating 'sparse_kv_plan_tiling.h.gcov'
+
+File 'sparse_kv_plan/op_kernel/sparse_kv_plan_merge_sources.h'
+Lines executed:100.00% of 46
+Branches executed:100.00% of 26
+Taken at least once:100.00% of 26
+Calls executed:100.00% of 5
+Creating 'sparse_kv_plan_merge_sources.h.gcov'
+
+gcov -bc check.gcno (sparse_kv_plan_tiling.h, line 68; raw branch counts)
+      152:   68:    return rows % requests == 0 && width >= 1 && width <= 8 && capacity == required;
+branch  0 taken 150 (fallthrough)
+branch  1 taken 2
+branch  2 taken 150 (fallthrough)
+branch  3 taken 0
+branch  4 taken 149 (fallthrough)
+branch  5 taken 1
+branch  6 taken 146 (fallthrough)
+branch  7 taken 3
+
+Two headers combined (counts cross-checked with gcov -bcj check.gcno)
+Lines executed: 88/88 (100.00%)
+Branches executed: 104/104 (100.00%)
+Taken at least once: 103/104 (99.04%)
+Functions executed: 6/6 (100.00%)
+Calls executed: 6/6 (100.00%)
+Excludes check_adaptive_tiling.cpp and standard library headers. No NPU execution.
